@@ -1,0 +1,13 @@
+# crates.io mirror for reliable downloads in mainland China. Remove this file to use the
+# official registry directly.
+[source.crates-io]
+replace-with = "rsproxy-sparse"
+
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"
+
+[net]
+retry = 5
+
+[http]
+proxy = ""

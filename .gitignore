@@ -1,0 +1,29 @@
+# ---- Rust build output ----
+/target
+**/*.rs.bk
+*.pdb
+*.dSYM
+
+# ---- Packaged deliverables ----
+/dist
+
+# ---- Bundled third-party packaging tools (NSIS) ----
+/.tools
+
+# ---- Local benchmark / verification harness ----
+# Machine specific: raw samples, release snapshots, screenshots and run logs.
+# Kept on disk for local use, never committed.
+/perf
+/.verify
+*.log
+
+# ---- Personal working notes ----
+/.workbuddy
+
+# ---- OS / editor junk ----
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
