@@ -1,0 +1,3 @@
+// 可执行文件图标资源：由 build.rs 通过 windres 编译并链接进 luma.exe，
+// 使资源管理器、任务栏和快捷方式在没有外部 luma.ico 时也能显示程序图标。
+1 ICON "icon.ico"
