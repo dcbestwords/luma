@@ -10,10 +10,11 @@ use std::time::{Duration, Instant};
 
 use windows::core::{PCWSTR, w};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, HWND_MESSAGE,
-    MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SendMessageW, TranslateMessage, WINDOW_STYLE,
-    WINDOW_EX_STYLE, WNDCLASSW, WM_COPYDATA,
+    MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SendMessageW, SW_SHOWNORMAL, TranslateMessage,
+    WINDOW_STYLE, WINDOW_EX_STYLE, WNDCLASSW, WM_COPYDATA,
 };
 
 use super::{Availability, FileHit, Search};
@@ -288,6 +289,32 @@ fn read_wide(raw: &[u8], offset: usize) -> Option<String> {
         }
     }
     Some(String::from_utf16_lossy(&units))
+}
+
+/// Shows `path` in Explorer with the file selected. Uses `explorer.exe /select,` because there is
+/// no Shell API for "reveal" that works for both files and folders.
+pub fn reveal(path: &str) -> Result<(), String> {
+    let explorer = to_wide("explorer.exe");
+    let params = to_wide(&format!("/select,\"{path}\""));
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR::null(),
+            PCWSTR(explorer.as_ptr()),
+            PCWSTR(params.as_ptr()),
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if (result.0 as isize) <= 32 {
+        return Err(format!("资源管理器没有响应（代码 {}）", result.0 as isize));
+    }
+    Ok(())
+}
+
+/// UTF-16 buffer with a terminating NUL for the wide Win32 calls.
+fn to_wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 #[cfg(test)]

@@ -215,6 +215,10 @@ pub struct Config {
     /// How often the application index is re-scanned while the launcher runs.
     #[serde(default)]
     pub rescan_interval: RescanInterval,
+    /// Whole-disk file search in the Files screen. Needs a running Everything instance; when none
+    /// is found the switch stays visible but greyed out, and the screen explains why.
+    #[serde(default = "file_search_default")]
+    pub file_search: bool,
     /// Extra search terms per stable entry key (`app:<target>`, `link:<id>`, `setting:<uri>`).
     #[serde(default)]
     pub aliases: BTreeMap<String, Vec<String>>,
@@ -229,6 +233,7 @@ struct FileOut<'a> {
     hotkey: &'a HotkeySetting,
     search_engine: SearchEngine,
     rescan_interval: RescanInterval,
+    file_search: bool,
     aliases: &'a BTreeMap<String, Vec<String>>,
     hidden: &'a [String],
 }
@@ -241,10 +246,18 @@ struct RawFile {
     search_engine: SearchEngine,
     #[serde(default)]
     rescan_interval: RescanInterval,
+    #[serde(default = "file_search_default")]
+    file_search: bool,
     #[serde(default)]
     aliases: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     hidden: Vec<String>,
+}
+
+/// File search is on out of the box: the only precondition is a running Everything, and the
+/// settings switch greys itself out when that is missing.
+fn file_search_default() -> bool {
+    true
 }
 
 /// Path of the preferences file inside the Luma configuration directory.
@@ -291,6 +304,7 @@ fn save_to(path: &Path, config: &Config) -> Result<(), String> {
         hotkey: &config.hotkey,
         search_engine: config.search_engine,
         rescan_interval: config.rescan_interval,
+        file_search: config.file_search,
         aliases: &config.aliases,
         hidden: &config.hidden,
     };
@@ -337,6 +351,7 @@ impl Config {
             hotkey,
             search_engine: raw.search_engine,
             rescan_interval: raw.rescan_interval,
+            file_search: raw.file_search,
             aliases,
             hidden,
         }

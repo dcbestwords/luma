@@ -18,6 +18,7 @@ use cpui_desktop::{
 use crate::apps::{self, AppEntry, AppInfo, EntryKind, LoadedIcon};
 use crate::autostart;
 use crate::config::{self, Config, HotkeySetting, RescanInterval, SearchEngine};
+use crate::files;
 use crate::links;
 use crate::links_panel::{LinksPanel, monogram_label};
 use crate::profile::{self, FrameKind, Sec};
@@ -42,6 +43,22 @@ const ICON_BATCH: usize = 8;
 /// are actually painted request their icon; icons outside the current viewport are evicted least
 /// recently seen first once this limit is exceeded.
 const ICON_CACHE_LIMIT: usize = 64;
+/// Rows the Files screen asks Everything for. The IPC round trip carries this many items in one
+/// reply; more would only add parsing cost without being visible.
+const FILES_LIMIT: usize = 40;
+/// How long the Files query waits for Everything before giving up: an order of magnitude above
+/// the measured round trip, so a slow moment does not show up as an empty list.
+const FILES_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+/// Recently opened files listed on the Files screen before a query is typed.
+const FILES_RECENT: usize = 3;
+/// Quiet window that ends a typing burst before the `luma-everything` thread queries.
+const FILES_COALESCE: std::time::Duration = std::time::Duration::from_millis(60);
+/// How long the worker keeps retrying while Everything is not running yet.
+const FILES_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Usage keys of opened files are `file:<path>`; the prefix is also how they are found again.
+const FILE_PREFIX: &str = "file:";
+/// Opened files remembered for the recent list before the oldest are dropped.
+const FILE_USAGE_LIMIT: usize = 200;
 /// Logical pixels of vertical wheel travel that move the search selection by one row: one
 /// default mouse-wheel notch (three text lines of the launcher theme). Trackpad deltas
 /// accumulate to the same distance.
@@ -86,11 +103,27 @@ fn register_first_default(shortcuts: &GlobalShortcuts) -> Option<ActiveHotkey> {
     None
 }
 
-/// Whether the main window shows the search view or the embedded settings center.
+/// Whether the main window shows the search view, the whole-disk Files screen or the embedded
+/// settings center. The Files screen deliberately shares nothing with the search pipeline: it has
+/// its own query text, its own result list and its own worker, so app/link ranking stays untouched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Search,
+    Files,
     Settings,
+}
+
+/// Where the Files screen's current query stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilesStatus {
+    /// No query typed yet; the screen shows the how-to hints and recent files.
+    Idle,
+    /// A request is out at the worker.
+    Waiting,
+    /// The list reflects the latest answered query.
+    Ready,
+    /// Everything is not running (or refused the query).
+    Unavailable,
 }
 
 /// Sections of the embedded settings center.
@@ -297,7 +330,16 @@ enum AppEvent {
         generation: u64,
         message: WorkerMessage,
     },
+    /// One answered file query from the `luma-everything` thread.
+    Files(FilesReply),
     AutoHide,
+}
+
+/// Answer to one whole-disk query. `query` echoes what was asked so the UI can drop replies that
+/// a newer keystroke has already made obsolete.
+struct FilesReply {
+    query: String,
+    result: Result<files::Search, String>,
 }
 
 /// Where a row of the unified launcher list comes from.
@@ -409,11 +451,13 @@ enum ListSlot {
     Entry { filtered: usize },
 }
 
-/// Result of clicking inside the list area: an ordinary row, or the fallback web-search row.
+/// Result of clicking inside the list area: an ordinary row, the fallback web-search row, or the
+/// "search files" candidate that opens the Files screen with the typed query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ListActivation {
     Row(usize),
     WebSearch,
+    Files,
 }
 
 /// The whole application state. CPUI rebuilds the view from this on demand, so there are no
@@ -524,6 +568,37 @@ pub struct Launcher {
     return_to_main_requested: bool,
     /// Waker of the event loop, to schedule an `update` right after a frame asks for one.
     waker: Option<Waker>,
+
+    // -- Files screen -------------------------------------------------------------------------
+    /// Query text of the Files screen. Kept apart from [`Self::query`] so stepping back to the
+    /// search view restores exactly what the user typed there.
+    files_query: String,
+    /// Latest hits from Everything, already trimmed to [`FILES_LIMIT`].
+    files_hits: Vec<files::FileHit>,
+    /// How many files Everything matched in total, before the limit.
+    files_total: usize,
+    /// IPC round trip of the answer currently on screen.
+    files_elapsed: Option<std::time::Duration>,
+    files_status: FilesStatus,
+    /// Why the last query failed, shown in place of the list.
+    files_error: Option<String>,
+    files_selected: usize,
+    /// Scroll accumulator for the Files list, mirrored from the search view's wheel handling.
+    files_wheel_accum: f32,
+    /// Requests to the `luma-everything` thread; created the first time the screen opens.
+    files_tx: Option<Sender<String>>,
+    /// The query that is out at the worker, so identical text is not sent twice.
+    files_requested: String,
+    /// Latest availability probe; drives the candidate row and the settings switch.
+    files_ready: bool,
+    /// Requests keyboard focus for the Files input on the next frame.
+    files_focus: bool,
+    /// Per-extension icons keyed by [`apps::launch_id`] of [`files::icon_key`]. `None` means the
+    /// shell had nothing for that extension, so the row keeps its letter tile.
+    files_icons: std::collections::HashMap<u64, Option<Bitmap>>,
+    /// True while the "search files" row above the results holds the keyboard selection. The
+    /// candidate row is not part of `filtered`, so this flag is the whole of its selection state.
+    candidate_selected: bool,
 }
 
 impl Launcher {
@@ -600,6 +675,20 @@ impl Launcher {
             open_links_requested: false,
             return_to_main_requested: false,
             waker: None,
+            files_query: String::new(),
+            files_hits: Vec::new(),
+            files_total: 0,
+            files_elapsed: None,
+            files_status: FilesStatus::Idle,
+            files_error: None,
+            files_selected: 0,
+            files_wheel_accum: 0.0,
+            files_tx: None,
+            files_requested: String::new(),
+            files_ready: false,
+            files_focus: false,
+            files_icons: std::collections::HashMap::new(),
+            candidate_selected: false,
         }
     }
 
@@ -765,7 +854,20 @@ impl Launcher {
         self.settings_error = None;
         self.query.clear();
         self.selected = 0;
+        self.candidate_selected = false;
         self.pinned_selection_visible = false;
+        // Entering the launcher is also the first moment the Files screen could be used; probing
+        // here keeps the candidate row honest without touching the query path later on.
+        if self.config.file_search {
+            self.refresh_files_ready();
+        }
+        self.files_query.clear();
+        self.files_hits.clear();
+        self.files_total = 0;
+        self.files_elapsed = None;
+        self.files_status = FilesStatus::Idle;
+        self.files_error = None;
+        self.files_requested.clear();
         self.sync_links();
         self.rebuild_filtered();
         self.error = None;
@@ -918,6 +1020,187 @@ impl Launcher {
             return;
         }
         self.request_rescan(waker);
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Files screen (whole-disk search through a running Everything)
+    // ----------------------------------------------------------------------------------------
+
+    /// Re-probes Everything: one `FindWindowW`, so this is cheap enough to refresh on open and
+    /// whenever the settings page is painted.
+    fn refresh_files_ready(&mut self) {
+        self.files_ready = matches!(files::probe(), files::Availability::Ready);
+    }
+
+    /// Opens the Files screen, carrying the search view's query over as the first search.
+    fn open_files(&mut self) {
+        self.refresh_files_ready();
+        self.files_query = self.query.trim().to_owned();
+        self.files_hits.clear();
+        self.files_total = 0;
+        self.files_elapsed = None;
+        self.files_selected = 0;
+        self.files_wheel_accum = 0.0;
+        self.files_error = None;
+        self.files_requested.clear();
+        self.screen = Screen::Files;
+        self.files_focus = true;
+        if self.files_query.is_empty() {
+            self.files_status = FilesStatus::Idle;
+        } else if self.files_ready {
+            self.files_status = FilesStatus::Waiting;
+            self.request_files();
+        } else {
+            self.files_status = FilesStatus::Unavailable;
+        }
+    }
+
+    /// Steps back to the search view, which still holds the query the user typed there.
+    fn close_files(&mut self) {
+        self.screen = Screen::Search;
+        self.focus_input = true;
+    }
+
+    /// True while the "search files" row should sit above the search results.
+    fn files_candidate(&self) -> bool {
+        self.config.file_search && self.files_ready && !self.query.trim().is_empty()
+    }
+
+    /// Hands the current Files query to the `luma-everything` thread. The same text is never sent
+    /// twice, so a frame that merely repaints does not cost a round trip.
+    fn request_files(&mut self) {
+        let query = self.files_query.trim().to_owned();
+        if query.is_empty() || query == self.files_requested {
+            return;
+        }
+        if self.files_tx.is_none() {
+            self.files_tx = spawn_files_worker(self.events_tx.clone(), self.waker.clone());
+        }
+        let Some(tx) = &self.files_tx else {
+            self.files_status = FilesStatus::Unavailable;
+            self.files_error = Some("无法启动文件搜索线程".to_owned());
+            return;
+        };
+        self.files_requested = query.clone();
+        if tx.send(query).is_err() {
+            // The thread is gone; rebuild it on the next keystroke.
+            self.files_tx = None;
+            self.files_status = FilesStatus::Unavailable;
+            self.files_error = Some("文件搜索线程已退出".to_owned());
+        }
+    }
+
+    fn handle_files_reply(&mut self, reply: FilesReply) {
+        // A newer keystroke already asked for something else: the answer would only flicker.
+        if reply.query != self.files_requested {
+            return;
+        }
+        match reply.result {
+            Ok(search) => {
+                self.files_hits = search.hits;
+                self.files_total = search.total;
+                self.files_elapsed = Some(search.elapsed);
+                self.files_status = FilesStatus::Ready;
+                self.files_error = None;
+                self.files_ready = true;
+                if self.files_selected >= self.files_hits.len() {
+                    self.files_selected = self.files_hits.len().saturating_sub(1);
+                }
+                self.request_file_icons();
+            }
+            Err(error) => {
+                self.files_hits.clear();
+                self.files_total = 0;
+                self.files_elapsed = None;
+                self.files_status = FilesStatus::Unavailable;
+                self.files_ready = false;
+                self.files_error = Some(error);
+            }
+        }
+    }
+
+    fn move_files_selection(&mut self, delta: isize) {
+        if self.files_hits.is_empty() {
+            self.files_selected = 0;
+            return;
+        }
+        let last = (self.files_hits.len() - 1) as isize;
+        self.files_selected = (self.files_selected as isize + delta).clamp(0, last) as usize;
+    }
+
+    fn files_selected_hit(&self) -> Option<&files::FileHit> {
+        self.files_hits.get(self.files_selected)
+    }
+
+    /// Opens the selected hit and remembers it as a recently used file.
+    fn open_selected_file(&mut self, ui: &mut Ui<'_>) {
+        let Some(hit) = self.files_selected_hit() else {
+            return;
+        };
+        let path = hit.path.clone();
+        match apps::launch_app(&path) {
+            Ok(()) => {
+                let key = file_usage_key(&path);
+                self.usage.record(&key, links::now_unix());
+                self.trim_file_usage();
+                if let Err(error) = usage::save(&self.usage) {
+                    crate::console::err(&format!("luma: {error}"));
+                }
+                ui.hide_window();
+            }
+            Err(error) => self.files_error = Some(format!("无法打开文件：{error}")),
+        }
+    }
+
+    /// Shows the selected hit in Explorer with the file selected.
+    fn reveal_selected_file(&mut self) {
+        let Some(hit) = self.files_selected_hit() else {
+            return;
+        };
+        let path = hit.path.clone();
+        if let Err(error) = files::reveal(&path) {
+            self.files_error = Some(format!("无法定位文件：{error}"));
+        }
+    }
+
+    /// Keeps `file:` usage keys bounded: file history would otherwise grow without limit because
+    /// every opened document is a new entry.
+    fn trim_file_usage(&mut self) {
+        self.usage.trim_prefix("file:", FILE_USAGE_LIMIT);
+    }
+
+    /// Recently opened files, newest first — the three shown before a query is typed.
+    fn recent_files(&self) -> Vec<String> {
+        self.usage
+            .recent_with_prefix("file:", FILES_RECENT)
+            .into_iter()
+            .map(|key| key[FILE_PREFIX.len()..].to_owned())
+            .collect()
+    }
+
+    /// Requests one icon per extension seen in the current hits. Extracting from the hit itself
+    /// makes Explorer hand back the icon it would use for that file.
+    fn request_file_icons(&mut self) {
+        let mut wanted: Vec<(u64, String)> = Vec::new();
+        for hit in &self.files_hits {
+            let id = apps::launch_id(&files::icon_key(hit));
+            if self.files_icons.contains_key(&id) {
+                continue;
+            }
+            self.files_icons.insert(id, None);
+            wanted.push((id, hit.path.clone()));
+            if wanted.len() >= ICON_BATCH {
+                break;
+            }
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        if let Some(tx) = &self.icon_tx
+            && tx.send(IndexRequest::Icons(wanted)).is_err()
+        {
+            self.icon_tx = None;
+        }
     }
 
     /// Replaces the list with a first scan result: nothing to reuse and the icons are gone.
@@ -1315,6 +1598,12 @@ impl Launcher {
                     let bitmap = loaded.and_then(|loaded| {
                         Bitmap::from_rgba(loaded.width, loaded.height, loaded.rgba)
                     });
+                    // File-extension icons share the worker but keep their own cache: the id is
+                    // never in `id_index`, and the Files list paints straight from this map.
+                    if self.files_icons.contains_key(&id) {
+                        self.files_icons.insert(id, bitmap);
+                        continue;
+                    }
                     let mut stored = false;
                     if let Some(bitmap) = bitmap
                         && let Some(&index) = self.id_index.get(&id)
@@ -1528,6 +1817,12 @@ impl Launcher {
             self.wheel_accum = 0.0;
             self.error = None;
             self.notice = None;
+            self.candidate_selected = false;
+            // The candidate row only appears when Everything is actually up, so a query refresh
+            // is also the moment to re-check that.
+            if self.config.file_search {
+                self.refresh_files_ready();
+            }
             self.rebuild_filtered();
         }
     }
@@ -1540,6 +1835,63 @@ impl Launcher {
     /// True when the list is currently showing the single fallback web-search row.
     fn web_fallback_active(&self) -> bool {
         self.filtered.is_empty() && self.web_query().is_some()
+    }
+
+    /// Renders the "search files" candidate that sits on top of the results. It keeps the accent
+    /// tile so it reads as a different corpus from the app rows below, and shows Enter as its own
+    /// keycap hint once the keyboard selection reaches it. Returns true when clicked.
+    fn files_candidate_row(&self, ui: &mut Ui<'_>) -> bool {
+        let selected = self.candidate_selected;
+        let base_bg = if selected {
+            ROW_SELECTED
+        } else {
+            Color::hex(0x000000).alpha(0.0)
+        };
+        let query = self.query.trim().to_owned();
+        let (_, response) = ui
+            .row()
+            .w_fill()
+            .h(ROW_H)
+            .px(12)
+            .gap(14)
+            .items_center()
+            .rounded(13)
+            .bg(base_bg)
+            .hover(move |style| {
+                style.bg(if selected { ROW_SELECTED_HOVER } else { ROW_HOVER })
+            })
+            .children_with_response(|ui| {
+                ui.row()
+                    .size(ROW_ICON, ROW_ICON)
+                    .center()
+                    .rounded(10)
+                    .bg(ACCENT.alpha(0.16))
+                    .border(1, FALLBACK_TILE_BORDER)
+                    .children(|ui| {
+                        ui.icon(IconName::FileText).size(19).text_color(ACCENT);
+                    });
+                ui.text(format!("在文件中查找 “{query}”"))
+                    .text_size(16.0)
+                    .font_medium()
+                    .text_color(if selected {
+                        Color::hex(0xFFFFFF)
+                    } else {
+                        TEXT_PRIMARY
+                    })
+                    .truncate()
+                    .w_fill();
+                if selected {
+                    hint(ui, "↵", "进入");
+                } else {
+                    ui.text("全盘文件")
+                        .text_size(12.5)
+                        .text_color(TEXT_TERTIARY);
+                }
+            });
+        if response.hovered() {
+            ui.set_cursor(CursorIcon::Pointer);
+        }
+        response.clicked()
     }
 
     /// Renders the single row offered when a non-empty query matches no ordinary entry.
@@ -1696,7 +2048,8 @@ impl Launcher {
 /// pinned entry and at least one launchable item (so no scanning/failed/empty explanation
 /// applies). The placeholder area is left out and the window shrinks to header + footer.
     fn empty_query_blank(&self) -> bool {
-        matches!(self.scan, ScanState::Ready)
+        self.query.trim().is_empty()
+            && matches!(self.scan, ScanState::Ready)
             && self.filtered.is_empty()
             && self
                 .rows
@@ -1818,7 +2171,17 @@ impl Launcher {
 
     fn list_area(&mut self, ui: &mut Ui<'_>) -> Option<ListActivation> {
         if self.query.trim().is_empty() && !matches!(self.scan, ScanState::Scanning) {
+            self.candidate_selected = false;
             return self.pinned_area(ui);
+        }
+        // The whole-disk search candidate sits above everything the query matched, including the
+        // "no match" and web-search states, because it is about a different corpus entirely.
+        if self.files_candidate() {
+            if self.files_candidate_row(ui) {
+                return Some(ListActivation::Files);
+            }
+        } else {
+            self.candidate_selected = false;
         }
         if self.filtered.is_empty() {
             if let Some(query) = self.web_query() {
@@ -2073,6 +2436,12 @@ impl Launcher {
                         self.request_links_panel();
                         ui.open_window(links_window(), links_window_options());
                     }
+                    if self.config.file_search && self.files_ready {
+                        if hint_button(ui, "Ctrl+F", "文件") {
+                            self.open_files();
+                            ui.request_repaint();
+                        }
+                    }
                     if has_selection {
                         hint(ui, "Ctrl+D", if selected_pinned { "取消固定" } else { "固定" });
                     }
@@ -2086,6 +2455,416 @@ impl Launcher {
                         hint(ui, "↵", "打开");
                     }
                     hint(ui, "Esc", esc_hint);
+                });
+            });
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Files screen (whole-disk search)
+    // ----------------------------------------------------------------------------------------
+
+    /// One full Files frame: keys, header, result list, footer. Every piece of state here is
+    /// separate from the search view, so Esc restores the search exactly as it was.
+    fn render_files(&mut self, ui: &mut Ui<'_>) {
+        let mut open_requested = false;
+        let mut reveal_requested = false;
+
+        if ui.input().preedit.is_empty() {
+            if ui.take_key(Key::Escape) {
+                self.close_files();
+                ui.request_repaint();
+                return;
+            } else if ui.take_key(Key::Down) {
+                self.move_files_selection(1);
+            } else if ui.take_key(Key::Up) {
+                self.move_files_selection(-1);
+            } else if ui.take_key(Key::PageDown) {
+                self.move_files_selection(VISIBLE_ROWS as isize);
+            } else if ui.take_key(Key::PageUp) {
+                self.move_files_selection(-(VISIBLE_ROWS as isize));
+            } else if ui.take_key(Key::Enter) {
+                if ui.input().command {
+                    reveal_requested = true;
+                } else {
+                    open_requested = true;
+                }
+            }
+        }
+
+        let wheel = ui.input().scroll;
+        if wheel != 0.0 {
+            let steps = drain_wheel_steps(&mut self.files_wheel_accum, wheel);
+            if steps != 0 {
+                self.move_files_selection(steps);
+            }
+        }
+
+        theme::panel_frame(ui, |ui| {
+            self.files_header(ui);
+            ui.container(Style::row().w_fill().h(1).bg(HAIRLINE));
+            ui.column()
+                .fill()
+                .px(10)
+                .py(BODY_PAD_Y)
+                .children(|ui| {
+                    if let Some(index) = self.files_body(ui) {
+                        self.files_selected = index;
+                        open_requested = true;
+                    }
+                });
+            self.files_footer(ui);
+        });
+
+        if open_requested {
+            self.open_selected_file(ui);
+        } else if reveal_requested {
+            self.reveal_selected_file();
+        }
+    }
+
+    fn files_header(&mut self, ui: &mut Ui<'_>) {
+        let mut changed = false;
+        let mut back = false;
+        let waiting = self.files_status == FilesStatus::Waiting;
+        ui.row()
+            .w_fill()
+            .h(HEADER_H)
+            .px(22)
+            .gap(13)
+            .items_center()
+            .drag_window()
+            .children(|ui| {
+                ui.icon(IconName::FileText)
+                    .size(21)
+                    .text_color(PLACEHOLDER);
+
+                let search_theme = theme::search_theme(&ui.theme());
+                let input = ui.with_theme(search_theme, |ui| {
+                    ui.text_input(&mut self.files_query)
+                        .placeholder("在文件中查找")
+                        .unframed()
+                        .w_fill()
+                        .response()
+                });
+                if std::mem::take(&mut self.files_focus) {
+                    ui.focus(&input);
+                }
+                changed = input.changed();
+
+                if waiting {
+                    ui.row().text_color(ACCENT).children(|ui| {
+                        ui.spinner().size(22);
+                    });
+                } else {
+                    ui.row().size(22, 22).children(|_| {});
+                }
+
+                if ui
+                    .button("返回")
+                    .ghost()
+                    .small()
+                    .tooltip("回到应用与网址搜索")
+                    .clicked()
+                {
+                    back = true;
+                }
+            });
+
+        if back {
+            self.close_files();
+            return;
+        }
+        if !changed {
+            return;
+        }
+        self.files_selected = 0;
+        self.files_wheel_accum = 0.0;
+        self.files_error = None;
+        let trimmed = self.files_query.trim().to_owned();
+        if trimmed.is_empty() {
+            self.files_requested.clear();
+            self.files_hits.clear();
+            self.files_total = 0;
+            self.files_elapsed = None;
+            self.files_status = FilesStatus::Idle;
+        } else if self.files_ready {
+            self.files_status = FilesStatus::Waiting;
+            self.request_files();
+        } else {
+            self.refresh_files_ready();
+            if self.files_ready {
+                self.files_status = FilesStatus::Waiting;
+                self.request_files();
+            } else {
+                self.files_status = FilesStatus::Unavailable;
+                self.files_error = Some("未检测到正在运行的 Everything".to_owned());
+            }
+        }
+    }
+
+    /// Draws the body and returns the index of a clicked row, if any.
+    fn files_body(&mut self, ui: &mut Ui<'_>) -> Option<usize> {
+        match self.files_status {
+            FilesStatus::Idle => {
+                self.files_idle_view(ui);
+                None
+            }
+            FilesStatus::Waiting if self.files_hits.is_empty() => {
+                files_notice(
+                    ui,
+                    IconName::Search,
+                    "正在全盘查找…",
+                    "在 Everything 的索引里按文件名匹配",
+                );
+                None
+            }
+            FilesStatus::Unavailable => {
+                let detail = self
+                    .files_error
+                    .clone()
+                    .unwrap_or_else(|| "安装或启动 Everything 后会自动恢复".to_owned());
+                files_notice(ui, IconName::Alert, "需要正在运行的 Everything", &detail);
+                None
+            }
+            _ if self.files_hits.is_empty() => {
+                files_notice(
+                    ui,
+                    IconName::Search,
+                    "没有找到匹配的文件",
+                    "试试更短的文件名或扩展名，例如 .pdf",
+                );
+                None
+            }
+            _ => self.files_list(ui),
+        }
+    }
+
+    fn files_list(&mut self, ui: &mut Ui<'_>) -> Option<usize> {
+        let selected = self.files_selected.min(self.files_hits.len() - 1);
+        let pointer_engaged = self.pointer_engaged;
+        let hits = &self.files_hits;
+        let icons = &self.files_icons;
+        let mut clicked: Option<usize> = None;
+
+        let list = ui
+            .list(hits.len())
+            .estimated_row_height(ROW_H)
+            .fill()
+            .scroll_smooth()
+            .scrollbar(Scrollbar::Never)
+            .show(|ui, index| {
+                let Some(hit) = hits.get(index) else {
+                    return;
+                };
+                let is_selected = index == selected;
+                let base_bg = if is_selected {
+                    ROW_SELECTED
+                } else {
+                    Color::hex(0x000000).alpha(0.0)
+                };
+                let (_, response) = ui
+                    .row()
+                    .w_fill()
+                    .h(ROW_H)
+                    .px(12)
+                    .gap(14)
+                    .items_center()
+                    .rounded(13)
+                    .bg(base_bg)
+                    .hover(move |style| {
+                        if pointer_engaged {
+                            style.bg(if is_selected { ROW_SELECTED_HOVER } else { ROW_HOVER })
+                        } else {
+                            style.bg(base_bg)
+                        }
+                    })
+                    .children_with_response(|ui| {
+                        files_icon_slot(ui, hit, icons);
+                        let name_color = if is_selected {
+                            Color::hex(0xFFFFFF)
+                        } else {
+                            TEXT_PRIMARY
+                        };
+                        let tag_color = if is_selected {
+                            TEXT_SECONDARY
+                        } else {
+                            TEXT_TERTIARY
+                        };
+                        let (parent, _) = files::split_parent(&hit.path);
+                        ui.column().gap(0).w_fill().children(|ui| {
+                            ui.text(&hit.name)
+                                .text_size(16.0)
+                                .font_medium()
+                                .text_color(name_color)
+                                .truncate()
+                                .w_fill();
+                            if !parent.is_empty() {
+                                ui.text(parent)
+                                    .text_size(11.5)
+                                    .text_color(tag_color)
+                                    .truncate()
+                                    .w_fill();
+                            }
+                        });
+                        if hit.is_dir {
+                            ui.text("目录")
+                                .text_size(12.5)
+                                .text_color(tag_color);
+                        }
+                    });
+                if response.hovered() {
+                    ui.set_cursor(CursorIcon::Pointer);
+                }
+                if response.clicked() {
+                    clicked = Some(index);
+                }
+            });
+        ui.scroll_to_row(&list, selected);
+        clicked
+    }
+
+    /// Shown before anything is typed: how the mode works plus the files opened last.
+    fn files_idle_view(&mut self, ui: &mut Ui<'_>) {
+        let recent = self.recent_files();
+        if recent.is_empty() {
+            files_notice(
+                ui,
+                IconName::FileText,
+                "输入文件名，在整个硬盘中查找",
+                "↑↓ 选择 · ↵ 打开 · Ctrl+↵ 在资源管理器中定位 · Esc 返回",
+            );
+            return;
+        }
+        ui.column().fill().gap(10).children(|ui| {
+            ui.column().items_center().gap(3).children(|ui| {
+                ui.text("输入文件名，在整个硬盘中查找")
+                    .text_size(14.5)
+                    .font_medium()
+                    .text_color(TEXT_PRIMARY);
+                ui.text("↑↓ 选择 · ↵ 打开 · Ctrl+↵ 在资源管理器中定位 · Esc 返回")
+                    .text_size(12.0)
+                    .text_color(TEXT_TERTIARY);
+            });
+            ui.row()
+                .w_fill()
+                .h(26.0)
+                .px(12)
+                .items_center()
+                .children(|ui| {
+                    ui.text("最近打开")
+                        .text_size(11.5)
+                        .font_medium()
+                        .text_color(TEXT_TERTIARY);
+                });
+            for path in recent {
+                let name = files::split_parent(&path).1.to_owned();
+                let parent = files::split_parent(&path).0.to_owned();
+                let (_, response) = ui
+                    .row()
+                    .w_fill()
+                    .h(ROW_H)
+                    .px(12)
+                    .gap(14)
+                    .items_center()
+                    .rounded(13)
+                    .hover(|style| style.bg(ROW_HOVER))
+                    .children_with_response(|ui| {
+                        ui.row()
+                            .size(ROW_ICON, ROW_ICON)
+                            .center()
+                            .rounded(10)
+                            .bg(FALLBACK_TILE_BG)
+                            .border(1, FALLBACK_TILE_BORDER)
+                            .children(|ui| {
+                                ui.icon(IconName::FileText)
+                                    .size(19)
+                                    .text_color(TEXT_SECONDARY);
+                            });
+                        ui.column().gap(0).w_fill().children(|ui| {
+                            ui.text(&name)
+                                .text_size(16.0)
+                                .font_medium()
+                                .text_color(TEXT_PRIMARY)
+                                .truncate()
+                                .w_fill();
+                            ui.text(&parent)
+                                .text_size(11.5)
+                                .text_color(TEXT_TERTIARY)
+                                .truncate()
+                                .w_fill();
+                        });
+                    });
+                if response.hovered() {
+                    ui.set_cursor(CursorIcon::Pointer);
+                }
+                if response.clicked() {
+                    match apps::launch_app(&path) {
+                        Ok(()) => {
+                            let key = file_usage_key(&path);
+                            self.usage.record(&key, links::now_unix());
+                            self.trim_file_usage();
+                            if let Err(error) = usage::save(&self.usage) {
+                                crate::console::err(&format!("luma: {error}"));
+                            }
+                            ui.hide_window();
+                        }
+                        Err(error) => {
+                            self.files_error = Some(format!("无法打开文件：{error}"));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn files_footer(&mut self, ui: &mut Ui<'_>) {
+        ui.container(Style::row().w_fill().h(1).bg(HAIRLINE));
+        let label = match self.files_status {
+            FilesStatus::Idle => "文件搜索 · 无需事前索引".to_owned(),
+            FilesStatus::Waiting => "正在查找…".to_owned(),
+            FilesStatus::Unavailable => "Everything 未运行 · 启动后自动恢复".to_owned(),
+            FilesStatus::Ready => {
+                let shown = self.files_hits.len();
+                let total = self.files_total;
+                match self.files_elapsed {
+                    Some(elapsed) => format!(
+                        "显示 {shown} 项 · 共 {total} 项 · {:.1} ms",
+                        elapsed.as_secs_f64() * 1000.0
+                    ),
+                    None => format!("显示 {shown} 项 · 共 {total} 项"),
+                }
+            }
+        };
+
+        ui.row()
+            .w_fill()
+            .h(FOOTER_H)
+            .pl(20)
+            .pr(20)
+            .items_center()
+            .gap(16)
+            .children(|ui| {
+                match &self.files_error {
+                    Some(error) => {
+                        ui.text(error)
+                            .text_size(13.0)
+                            .text_color(Color::hex(0xFCA5A5))
+                            .truncate()
+                            .w_fill();
+                    }
+                    None => {
+                        ui.text(label)
+                            .text_size(13.0)
+                            .text_color(TEXT_TERTIARY)
+                            .truncate()
+                            .w_fill();
+                    }
+                }
+                ui.row().gap(13).items_center().children(|ui| {
+                    hint(ui, "↑↓", "选择");
+                    hint(ui, "↵", "打开");
+                    hint(ui, "Ctrl+↵", "定位");
+                    hint(ui, "Esc", "返回");
                 });
             });
     }
@@ -2394,6 +3173,11 @@ impl Launcher {
         let mut clear_requested = false;
         let mut autostart_change: Option<bool> = None;
         let mut engine_change: Option<SearchEngine> = None;
+        let mut file_search_change: Option<bool> = None;
+        // The switch greys out when Everything is missing, so the probe has to be fresh here.
+        if self.config.file_search {
+            self.refresh_files_ready();
+        }
 
         let recording = self.recording_hotkey;
         let configured = self.config.hotkey.clone();
@@ -2579,6 +3363,44 @@ impl Launcher {
             });
         });
 
+        // Whole-disk search stays visible even when Everything is missing, so the feature is
+        // discoverable; the switch is disabled and the caption says what to do about it.
+        let mut file_search_on = self.config.file_search;
+        let files_ready = self.files_ready;
+        settings_card(ui, |ui| {
+            ui.row().w_fill().items_center().gap(16).children(|ui| {
+                ui.column().gap(6.0).w_fill().children(|ui| {
+                    ui.text("全盘文件搜索")
+                        .text_size(14.5)
+                        .font_medium()
+                        .text_color(if files_ready { TEXT_PRIMARY } else { TEXT_TERTIARY });
+                    ui.text(if files_ready {
+                        "搜索结果里多一行「在文件中查找」，回车进入独立模式，不索引、不常驻内存"
+                    } else {
+                        "需要正在运行的 Everything：安装并启动后会自动恢复"
+                    })
+                    .text_size(12.0)
+                    .text_color(if files_ready { TEXT_TERTIARY } else { DANGER_TEXT })
+                    .truncate()
+                    .w_fill();
+                });
+                let mut toggled = false;
+                ui.row().disabled(!files_ready).children(|ui| {
+                    let tip = if files_ready {
+                        "写入 config.json 的 file_search"
+                    } else {
+                        "未检测到 Everything"
+                    };
+                    if ui.switch(&mut file_search_on, "").tooltip(tip).changed() {
+                        toggled = true;
+                    }
+                });
+                if toggled {
+                    file_search_change = Some(file_search_on);
+                }
+            });
+        });
+
         if start_recording {
             self.begin_hotkey_recording();
         }
@@ -2613,6 +3435,31 @@ impl Launcher {
         if let Some(interval) = rescan_change {
             self.set_rescan_interval(interval);
         }
+        if let Some(enabled) = file_search_change {
+            self.set_file_search(enabled);
+        }
+    }
+
+    /// Persists the whole-disk search switch.
+    fn set_file_search(&mut self, enabled: bool) {
+        if self.config.file_search == enabled {
+            return;
+        }
+        let before = self.config.clone();
+        self.config.file_search = enabled;
+        if let Err(error) = config::save(&self.config) {
+            self.config = before;
+            self.settings_notice = None;
+            self.settings_error = Some(format!("无法保存设置：{error}"));
+            return;
+        }
+        self.candidate_selected = false;
+        self.settings_error = None;
+        self.settings_notice = Some(if enabled {
+            "已开启全盘文件搜索：搜索结果首行多出「在文件中查找」".to_owned()
+        } else {
+            "已关闭全盘文件搜索".to_owned()
+        });
     }
 
     /// Persists the automatic rescan period chosen in the settings center.
@@ -3540,6 +4387,78 @@ fn row_icon_slot(ui: &mut Ui<'_>, entry: &LauncherRow, apps: &[AppEntry], panel:
     icon_slot(ui, entry, apps, panel, ROW_ICON, 10.0);
 }
 
+/// Icon tile of one whole-disk hit: the icon extracted for its extension when the shell had one,
+/// otherwise the extension text (or a folder glyph) on the neutral tile.
+fn files_icon_slot(
+    ui: &mut Ui<'_>,
+    hit: &files::FileHit,
+    icons: &std::collections::HashMap<u64, Option<Bitmap>>,
+) {
+    let id = apps::launch_id(&files::icon_key(hit));
+    if let Some(Some(bitmap)) = icons.get(&id) {
+        ui.image(bitmap).size(ROW_ICON, ROW_ICON).alt(&hit.name);
+        return;
+    }
+    ui.row()
+        .size(ROW_ICON, ROW_ICON)
+        .center()
+        .rounded(10)
+        .bg(FALLBACK_TILE_BG)
+        .border(1, FALLBACK_TILE_BORDER)
+        .children(|ui| {
+            if hit.is_dir {
+                ui.icon(IconName::Folder)
+                    .size(19)
+                    .text_color(TEXT_SECONDARY);
+                return;
+            }
+            let label = short_ext_label(&hit.name);
+            let size = if label.chars().count() > 3 { 10.5 } else { 12.0 };
+            ui.text(label)
+                .text_size(size)
+                .font_medium()
+                .text_color(TEXT_SECONDARY);
+        });
+}
+
+/// Up to four upper-case characters of the file's extension, used as the tile label.
+fn short_ext_label(name: &str) -> String {
+    let ext = name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+    let label: String = ext.chars().take(4).collect::<String>().to_uppercase();
+    if label.is_empty() {
+        "FILE".to_owned()
+    } else {
+        label
+    }
+}
+
+/// Centred notice with an icon tile, matching the search view's empty states.
+fn files_notice(ui: &mut Ui<'_>, icon: IconName, title: &str, detail: &str) {
+    ui.column()
+        .fill()
+        .items_center()
+        .justify_center()
+        .gap(14)
+        .children(|ui| {
+            ui.row()
+                .size(56, 56)
+                .center()
+                .rounded(18)
+                .bg(FALLBACK_TILE_BG)
+                .border(1, FALLBACK_TILE_BORDER)
+                .children(|ui| {
+                    ui.icon(icon).size(24).text_color(TEXT_TERTIARY);
+                });
+            ui.column().items_center().gap(4).children(|ui| {
+                ui.text(title)
+                    .text_size(16.0)
+                    .font_medium()
+                    .text_color(TEXT_PRIMARY);
+                ui.text(detail).text_size(13.0).text_color(TEXT_TERTIARY);
+            });
+        });
+}
+
 /// Icon of a launcher entry at `size` logical pixels: scanned app icon, fetched favicon, a
 /// monogram gradient tile, or the category icon of a Windows Settings page in a tinted rounded
 /// tile. `radius` is the tile rounding at [`ROW_ICON`]; larger sizes scale it with the size.
@@ -3714,6 +4633,13 @@ impl Launcher {
             return;
         }
 
+        if self.screen == Screen::Files {
+            let timer = profile::start(Sec::FileRender);
+            self.render_files(ui);
+            profile::stop(Sec::FileRender, timer);
+            return;
+        }
+
         if ui.shortcut_pressed(Shortcut::command(',')) {
             self.request_links_panel();
             self.open_links_requested = true;
@@ -3722,6 +4648,14 @@ impl Launcher {
                 waker.wake();
             }
             ui.request_repaint();
+        }
+
+        // Ctrl+F jumps straight into the Files screen, which is also the only way to reach its
+        // empty state (how-to hints + recent files) without typing a query first.
+        if self.config.file_search && ui.shortcut_pressed(Shortcut::command('f')) {
+            self.open_files();
+            ui.request_repaint();
+            return;
         }
 
         let mut hide_after = false;
@@ -3772,13 +4706,18 @@ impl Launcher {
                     self.clear_query(ui);
                 }
             } else if ui.take_key(Key::Down) {
-                if grid {
+                if self.candidate_selected {
+                    // Stepping off the "search files" row arms the first ordinary entry.
+                    self.candidate_selected = false;
+                } else if grid {
                     self.move_selection_grid(0, 1);
                 } else {
                     self.move_selection(1);
                 }
             } else if ui.take_key(Key::Up) {
-                if grid {
+                if !self.candidate_selected && self.files_candidate() && self.selected == 0 {
+                    self.candidate_selected = true;
+                } else if grid {
                     self.move_selection_grid(0, -1);
                 } else {
                     self.move_selection(-1);
@@ -3792,6 +4731,13 @@ impl Launcher {
             } else if ui.take_key(Key::PageUp) {
                 self.move_selection(-(VISIBLE_ROWS as isize));
             } else if ui.take_key(Key::Enter) {
+                if self.candidate_selected && self.files_candidate() {
+                    // The candidate row is on top of the results, so Enter over it opens the
+                    // Files screen with the typed query instead of launching an app.
+                    self.open_files();
+                    ui.request_repaint();
+                    return;
+                }
                 launch_row = self.selected_row_index();
                 if launch_row.is_none() && self.web_fallback_active() {
                     web_search = true;
@@ -3825,6 +4771,11 @@ impl Launcher {
             Some(ListActivation::Row(index)) => Some(index),
             Some(ListActivation::WebSearch) => {
                 web_search = true;
+                None
+            }
+            Some(ListActivation::Files) => {
+                self.open_files();
+                ui.request_repaint();
                 None
             }
             None => None,
@@ -3969,6 +4920,7 @@ impl Launcher {
                     message,
                 } if generation == self.generation => self.handle_worker(message),
                 AppEvent::Worker { .. } => {}
+                AppEvent::Files(reply) => self.handle_files_reply(reply),
             }
         }
         self.sync_links();
@@ -4049,6 +5001,86 @@ fn spawn_scan_worker(
             message: WorkerMessage::Failed(format!("无法启动索引线程：{error}")),
         });
         worker_waker.wake();
+    }
+}
+
+/// Usage key of a file opened from the Files screen.
+fn file_usage_key(path: &str) -> String {
+    format!("{FILE_PREFIX}{path}")
+}
+
+/// Starts the `luma-everything` thread and returns its request channel.
+///
+/// The thread owns the whole query pipeline so nothing on the UI thread ever blocks on IPC:
+/// it waits for a request, then keeps draining the channel for [`FILES_COALESCE`] so a burst of
+/// keystrokes collapses into the newest query, runs that one query, reports it, and parks again.
+fn spawn_files_worker(events: Sender<AppEvent>, waker: Option<Waker>) -> Option<Sender<String>> {
+    let (tx, rx) = mpsc::channel::<String>();
+    let spawned = thread::Builder::new()
+        .name("luma-everything".to_owned())
+        .spawn(move || {
+            use std::sync::mpsc::RecvTimeoutError;
+
+            let mut query = match rx.recv() {
+                Ok(query) => query,
+                Err(_) => return,
+            };
+            loop {
+                // Typing coalescing: the last request of a burst wins, and the burst ends after a
+                // short quiet window instead of a fixed delay from the first keystroke.
+                loop {
+                    match rx.recv_timeout(FILES_COALESCE) {
+                        Ok(newer) => query = newer,
+                        Err(RecvTimeoutError::Timeout) => break,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                let result = run_files_query(&query);
+                if events
+                    .send(AppEvent::Files(FilesReply {
+                        query: query.clone(),
+                        result,
+                    }))
+                    .is_err()
+                {
+                    return;
+                }
+                if let Some(waker) = &waker {
+                    waker.wake();
+                }
+                match rx.recv() {
+                    Ok(newer) => query = newer,
+                    Err(_) => return,
+                }
+            }
+        });
+    match spawned {
+        Ok(_) => Some(tx),
+        Err(error) => {
+            crate::console::err(&format!("luma: 无法启动文件搜索线程：{error}"));
+            None
+        }
+    }
+}
+
+/// One query, retried while Everything is not up yet: the service may be starting right after
+/// login, and a grey "needs Everything" line for those seconds would be wrong. Gives up after
+/// [`FILES_WAIT`] so a broken query cannot hang the thread.
+fn run_files_query(query: &str) -> Result<files::Search, String> {
+    let deadline = Instant::now() + FILES_WAIT;
+    loop {
+        let timer = profile::start(Sec::FileQuery);
+        let answer = files::query(query, FILES_LIMIT, FILES_TIMEOUT);
+        profile::stop(Sec::FileQuery, timer);
+        match answer {
+            Ok(search) => return Ok(search),
+            Err(error) => {
+                if !error.contains("未检测到") || Instant::now() >= deadline {
+                    return Err(error);
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+        }
     }
 }
 

@@ -42,6 +42,10 @@ pub enum Sec {
     SyncLinks,
     Update,
     RenderSettings,
+    /// Whole Files screen frame: header, result list and footer.
+    FileRender,
+    /// Sending one whole-disk query to Everything and waiting for the reply (worker thread).
+    FileQuery,
     PanelRender,
     PanelTopBar,
     PanelTabBar,
@@ -73,6 +77,8 @@ const SEC_NAMES: [&str; SEC_COUNT] = [
     "sync_links",
     "update",
     "render_settings",
+    "file_render",
+    "file_query",
     "panel_render",
     "panel_top_bar",
     "panel_tab_bar",

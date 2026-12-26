@@ -194,6 +194,44 @@ impl UsageBook {
             .map(|record| record.last_used)
     }
 
+    /// Drops the least recently used keys with `prefix` once more than `limit` of them exist.
+    /// Pinned keys are never dropped, and keys outside the prefix are untouched.
+    pub fn trim_prefix(&mut self, prefix: &str, limit: usize) {
+        let mut matching: Vec<(String, i64)> = self
+            .entries
+            .iter()
+            .filter(|(key, _)| key.starts_with(prefix))
+            .map(|(key, record)| (key.clone(), record.last_used))
+            .collect();
+        if matching.len() <= limit {
+            return;
+        }
+        matching.sort_by_key(|(_, last_used)| *last_used);
+        let surplus = matching.len() - limit;
+        for (key, _) in matching.into_iter().take(surplus) {
+            if self.pinned.iter().any(|pinned| pinned == &key) {
+                continue;
+            }
+            self.entries.remove(&key);
+        }
+    }
+
+    /// The `count` most recently used keys with `prefix`, newest first.
+    pub fn recent_with_prefix(&self, prefix: &str, count: usize) -> Vec<String> {
+        let mut matching: Vec<(&String, i64)> = self
+            .entries
+            .iter()
+            .filter(|(key, record)| key.starts_with(prefix) && record.count > 0)
+            .map(|(key, record)| (key, record.last_used))
+            .collect();
+        matching.sort_by(|(_, left), (_, right)| right.cmp(left));
+        matching
+            .into_iter()
+            .take(count)
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
     /// Ranking boost within one text-match tier: `ln(1 + count) + 0.35 * e^(-days / 14)`.
     /// Unused entries score zero.
     pub fn score(&self, key: &str, now_unix: i64) -> f32 {
@@ -246,6 +284,30 @@ mod tests {
         usage.record("app:a", now);
         assert!(usage.score("app:a", now) > before);
         assert!((usage.score("app:a", now - 3600) - usage.score("app:a", now)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn file_history_keeps_the_newest_and_drops_the_rest() {
+        let now = 1_800_000_000;
+        let mut usage = UsageBook::default();
+        usage.record("app:a", now);
+        for index in 0..5 {
+            usage.record(&format!("file:D:\\doc{index}.pdf"), now + index);
+        }
+        // Newest first, and only for the requested prefix.
+        assert_eq!(
+            usage.recent_with_prefix("file:", 3),
+            vec![
+                "file:D:\\doc4.pdf".to_owned(),
+                "file:D:\\doc3.pdf".to_owned(),
+                "file:D:\\doc2.pdf".to_owned(),
+            ]
+        );
+        // Trimming keeps the newest two and never touches other prefixes.
+        usage.trim_prefix("file:", 2);
+        assert_eq!(usage.recent_with_prefix("file:", 10).len(), 2);
+        assert_eq!(usage.recent_with_prefix("file:", 1)[0], "file:D:\\doc4.pdf");
+        assert!(usage.score("app:a", now) > 0.0);
     }
 
     #[test]
