@@ -5,11 +5,11 @@
 <table>
   <tr>
     <td><img src="docs/screenshots/main-pinned.png" width="440" alt="空查询：搜索框与已固定"></td>
-    <td><img src="docs/screenshots/main-search.png" width="440" alt="输入关键词筛选"></td>
+    <td><img src="docs/screenshots/main-search.png" width="440" alt="输入关键词筛选应用、网址与文件"></td>
   </tr>
   <tr>
     <td align="center">空查询：只有搜索框与「已固定」，窗口自动收起</td>
-    <td align="center">输入关键词即筛选应用与网址</td>
+    <td align="center">输入关键词即筛选应用与网址；装了 Everything 时首行可进全盘文件搜索</td>
   </tr>
   <tr>
     <td><img src="docs/screenshots/links-panel.png" width="440" alt="网址精灵"></td>
@@ -17,7 +17,7 @@
   </tr>
   <tr>
     <td align="center">网址精灵：分组、分类管理自定义网址</td>
-    <td align="center">设置中心：热键、开机自启、搜索引擎</td>
+    <td align="center">设置中心：热键、开机自启、搜索引擎、全盘文件搜索开关</td>
   </tr>
 </table>
 
