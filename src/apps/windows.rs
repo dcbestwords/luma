@@ -101,7 +101,7 @@ pub fn scan_apps() -> Result<Vec<AppInfo>, String> {
 }
 
 /// Extracts RGBA icons for `(id, launch target)` pairs. Items without a usable icon are skipped.
-pub fn load_icons(targets: &[(u32, String)]) -> Vec<LoadedIcon> {
+pub fn load_icons(targets: &[(u64, String)]) -> Vec<LoadedIcon> {
     if targets.is_empty() {
         return Vec::new();
     }

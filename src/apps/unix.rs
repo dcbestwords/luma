@@ -22,7 +22,7 @@ pub fn scan_apps() -> Result<Vec<AppInfo>, String> {
     }
 }
 
-pub fn load_icons(_targets: &[(u32, String)]) -> Vec<LoadedIcon> {
+pub fn load_icons(_targets: &[(u64, String)]) -> Vec<LoadedIcon> {
     Vec::new()
 }
 

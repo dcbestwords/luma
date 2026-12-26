@@ -1,6 +1,6 @@
 //! Resident launcher state, CPUI view and background coordination.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -17,7 +17,7 @@ use cpui_desktop::{
 
 use crate::apps::{self, AppEntry, AppInfo, EntryKind, LoadedIcon};
 use crate::autostart;
-use crate::config::{self, Config, HotkeySetting, SearchEngine};
+use crate::config::{self, Config, HotkeySetting, RescanInterval, SearchEngine};
 use crate::links;
 use crate::links_panel::{LinksPanel, monogram_label};
 use crate::profile::{self, FrameKind, Sec};
@@ -197,14 +197,25 @@ enum ScanState {
 }
 
 enum WorkerMessage {
+    /// Result of a full scan. The UI replaces its list when it is still building, and merges the
+    /// result into the live list when the index was already ready.
     Scanned(Vec<AppInfo>),
     /// Answer to one icon request: every id that was attempted plus the icons that could be
     /// extracted (ids without a matching icon keep their monogram tile).
     Icons {
-        ids: Vec<u32>,
+        ids: Vec<u64>,
         icons: Vec<LoadedIcon>,
     },
     Failed(String),
+}
+
+/// What the UI asks the index worker to do. The worker builds the list when it starts, then stays
+/// resident and serves both repeat scans and icon extraction.
+enum IndexRequest {
+    /// Scan `shell:AppsFolder` again and report through [`WorkerMessage::Scanned`].
+    Rescan,
+    /// Extract icons for `(id, launch target)` pairs, answered through [`WorkerMessage::Icons`].
+    Icons(Vec<(u64, String)>),
 }
 
 /// Bookkeeping for lazily extracted application icons.
@@ -215,9 +226,9 @@ enum WorkerMessage {
 /// (least recent first) so the cache can drop icons outside the current viewport.
 #[derive(Default)]
 struct LazyIcons {
-    pending: HashSet<u32>,
-    unavailable: HashSet<u32>,
-    recent: VecDeque<u32>,
+    pending: HashSet<u64>,
+    unavailable: HashSet<u64>,
+    recent: VecDeque<u64>,
 }
 
 impl LazyIcons {
@@ -228,21 +239,21 @@ impl LazyIcons {
     }
 
     /// True when the app still has to be requested from the worker.
-    fn wants(&self, id: u32) -> bool {
+    fn wants(&self, id: u64) -> bool {
         !self.pending.contains(&id) && !self.unavailable.contains(&id)
     }
 
-    fn request(&mut self, id: u32) {
+    fn request(&mut self, id: u64) {
         self.pending.insert(id);
     }
 
     /// Undoes [`Self::request`] when the request could not be handed to the worker.
-    fn unrequest(&mut self, id: u32) {
+    fn unrequest(&mut self, id: u64) {
         self.pending.remove(&id);
     }
 
     /// Records the worker's answer for `id`; returns true when a bitmap was stored.
-    fn finish(&mut self, id: u32, stored: bool) -> bool {
+    fn finish(&mut self, id: u64, stored: bool) -> bool {
         self.pending.remove(&id);
         if !stored {
             self.unavailable.insert(id);
@@ -251,7 +262,7 @@ impl LazyIcons {
     }
 
     /// Marks a resident icon as visible in the latest frame.
-    fn touch(&mut self, id: u32) {
+    fn touch(&mut self, id: u64) {
         if let Some(position) = self.recent.iter().position(|&entry| entry == id) {
             self.recent.remove(position);
         }
@@ -259,15 +270,15 @@ impl LazyIcons {
     }
 
     /// Picks resident icons to drop once `resident` exceeds `limit`: least recently visible
-    /// first, never one that is part of `visible`.
-    fn trim(&mut self, resident: usize, limit: usize, visible: &[usize]) -> Vec<u32> {
+    /// first, never one whose id is part of `visible`.
+    fn trim(&mut self, resident: usize, limit: usize, visible: &[u64]) -> Vec<u64> {
         let mut evicted = Vec::new();
         let mut resident = resident;
         while resident > limit {
             let Some(position) = self
                 .recent
                 .iter()
-                .position(|&id| !visible.contains(&(id as usize)))
+                .position(|id| !visible.contains(id))
             else {
                 break;
             };
@@ -409,7 +420,8 @@ enum ListActivation {
 /// widget handles to keep in sync.
 pub struct Launcher {
     query: String,
-    /// Scanned applications. `AppInfo::id` matches the index in this vector and the icon id.
+    /// Scanned applications, sorted by name. `AppInfo::id` is a stable identity derived from the
+    /// launch target (see [`apps::launch_id`]); `id_index` maps it to the current position.
     apps: Vec<AppEntry>,
     /// Unified rows: scanned applications, active 网址精灵 cards, then the built-in Windows
     /// Settings catalogue. Settings rows stay out of the empty-query view (see
@@ -430,8 +442,15 @@ pub struct Launcher {
     scan: ScanState,
     /// Lazy app-icon bookkeeping: requested / failed ids and recency of resident icons.
     icons: LazyIcons,
-    /// Sends `(id, launch target)` batches to the index worker, which extracts icons on demand.
-    icon_tx: Option<Sender<Vec<(u32, String)>>>,
+    /// Sends icon batches and rescan requests to the index worker.
+    icon_tx: Option<Sender<IndexRequest>>,
+    /// `AppInfo::id` → index into `apps`. Rebuilt whenever the app list changes, so icon bookkeeping
+    /// can follow identities while the vector is re-sorted by a rescan.
+    id_index: HashMap<u64, usize>,
+    /// When the last rescan request was handed to the worker; throttles automatic rescans.
+    last_rescan_request: Option<Instant>,
+    /// Consecutive failed rescans; drives the exponential backoff before the next attempt.
+    rescan_failures: u32,
     /// Transient launch failure shown at the left of the footer.
     error: Option<String>,
     /// Requests keyboard focus for the search field on the next frame.
@@ -540,6 +559,9 @@ impl Launcher {
             scan: ScanState::Scanning,
             icons: LazyIcons::default(),
             icon_tx: None,
+            id_index: HashMap::new(),
+            last_rescan_request: None,
+            rescan_failures: 0,
             error: None,
             focus_input: false,
             generation: 0,
@@ -821,6 +843,9 @@ impl Launcher {
 
     fn summon(&mut self, app: &mut AppControl<'_>) {
         self.prepare_for_open();
+        // Newly installed applications show up without a restart: the worker re-scans in the
+        // background once the configured interval has elapsed, and the result is merged in.
+        self.maybe_rescan_on_summon(app.waker());
         if app.windows().contains(&Window::MAIN) {
             app.focus_window(Window::MAIN);
         } else {
@@ -842,10 +867,13 @@ impl Launcher {
         self.summon(app);
     }
 
+    /// Starts (or restarts) the index worker with a clean state. Used at startup and as a fallback
+    /// when the resident worker is unreachable.
     fn begin_scan(&mut self, waker: Waker) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.apps.clear();
+        self.id_index.clear();
         self.icons.reset();
         // Saved links remain usable while the system index is being rebuilt.
         self.rebuild_rows();
@@ -853,10 +881,121 @@ impl Launcher {
         self.selected = 0;
         self.scan = ScanState::Scanning;
         self.error = None;
-        // Replacing the sender lets the previous index worker (blocked on icon requests) exit.
+        self.rescan_failures = 0;
+        // Replacing the sender lets the previous index worker (parked on its request channel) exit.
         let (icon_tx, icon_rx) = mpsc::channel();
         self.icon_tx = Some(icon_tx);
         spawn_scan_worker(generation, self.events_tx.clone(), waker, icon_rx);
+    }
+
+    /// Asks the resident worker for a fresh scan without touching the current list: the answer is
+    /// merged in afterwards, so the window never flashes an empty list and icons stay put.
+    fn request_rescan(&mut self, waker: Waker) {
+        self.last_rescan_request = Some(Instant::now());
+        let sent = self
+            .icon_tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(IndexRequest::Rescan).is_ok());
+        if !sent {
+            // The worker died (its thread could not be spawned, or it panicked): rebuild it.
+            self.begin_scan(waker);
+        }
+    }
+
+    /// Re-scans at most once per configured interval, backing off after consecutive failures.
+    fn maybe_rescan_on_summon(&mut self, waker: Waker) {
+        let Some(period) = self.config.rescan_interval.period() else {
+            return;
+        };
+        if !matches!(self.scan, ScanState::Ready) {
+            return;
+        }
+        let wait = rescan_delay(period, self.rescan_failures);
+        if self
+            .last_rescan_request
+            .is_some_and(|last| last.elapsed() < wait)
+        {
+            return;
+        }
+        self.request_rescan(waker);
+    }
+
+    /// Replaces the list with a first scan result: nothing to reuse and the icons are gone.
+    fn replace_scan(&mut self, infos: Vec<AppInfo>) {
+        self.apps = infos
+            .into_iter()
+            .map(|info| AppEntry { info, icon: None })
+            .collect();
+        self.icons.reset();
+        self.rebuild_id_index();
+        self.scan = ScanState::Ready;
+        self.selected = 0;
+        self.rebuild_rows();
+        self.rebuild_filtered();
+    }
+
+    /// Merges a rescan result into the live list: entries keep their icons, their position in the
+    /// selection and their pinned slot, and an unchanged result costs nothing but the comparison.
+    fn merge_scan(&mut self, infos: Vec<AppInfo>) {
+        let timer = profile::start(Sec::Merge);
+        let changes = scan_changes(&self.apps, &infos);
+        if changes.unchanged {
+            profile::stop(Sec::Merge, timer);
+            return;
+        }
+
+        // The selection follows its entry instead of its row number; the pinned grid keeps its
+        // armed/unarmed state across the merge.
+        let keep_key = self
+            .selected_row_index()
+            .and_then(|index| self.rows.get(index))
+            .map(|row| row.stable_key().to_owned());
+        let keep_pinned_selection = self.pinned_selection_visible;
+
+        let mut previous: HashMap<u64, AppEntry> =
+            self.apps.drain(..).map(|entry| (entry.info.id, entry)).collect();
+        let mut apps = Vec::with_capacity(infos.len());
+        for info in infos {
+            // Icons are keyed by identity, so an icon that was already extracted stays with its
+            // entry; only genuinely new entries start without one.
+            let icon = previous.remove(&info.id).and_then(|old| old.icon);
+            apps.push(AppEntry { info, icon });
+        }
+        self.apps = apps;
+        self.rebuild_id_index();
+        self.scan = ScanState::Ready;
+        self.rebuild_rows();
+        self.rebuild_filtered();
+        if let Some(key) = keep_key
+            && let Some(position) = self
+                .filtered
+                .iter()
+                .position(|&index| self.rows[index].stable_key() == key)
+        {
+            self.selected = position;
+        }
+        self.pinned_selection_visible = keep_pinned_selection;
+
+        // A query typed by the user is more important than the notice: the result list itself
+        // already shows what the rescan found.
+        if self.query.trim().is_empty() && (changes.added > 0 || changes.removed > 0) {
+            self.notice = Some(rescan_notice(
+                changes.added,
+                changes.removed,
+                changes.first_added.as_deref(),
+            ));
+        }
+        profile::stop(Sec::Merge, timer);
+    }
+
+    fn rebuild_id_index(&mut self) {
+        self.id_index.clear();
+        self.id_index.extend(
+            self.apps
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| (entry.info.id, index)),
+        );
     }
 
     fn ensure_shortcuts(&mut self) -> bool {
@@ -1107,7 +1246,7 @@ impl Launcher {
         TrayMenu::new()
             .item(TrayItem::new("open", open_label))
             .item(TrayItem::new("links", "网址精灵…"))
-            .item(TrayItem::new("reload", "重新索引应用"))
+            .item(TrayItem::new("reload", "立即刷新应用列表"))
             .separator()
             .item(TrayItem::new("quit", "退出 Luma"))
     }
@@ -1160,15 +1299,12 @@ impl Launcher {
     fn handle_worker(&mut self, message: WorkerMessage) {
         match message {
             WorkerMessage::Scanned(infos) => {
-                self.apps = infos
-                    .into_iter()
-                    .map(|info| AppEntry { info, icon: None })
-                    .collect();
-                self.icons.reset();
-                self.scan = ScanState::Ready;
-                self.selected = 0;
-                self.rebuild_rows();
-                self.rebuild_filtered();
+                self.rescan_failures = 0;
+                if matches!(self.scan, ScanState::Ready) {
+                    self.merge_scan(infos);
+                } else {
+                    self.replace_scan(infos);
+                }
             }
             WorkerMessage::Icons { ids, mut icons } => {
                 for id in ids {
@@ -1181,7 +1317,8 @@ impl Launcher {
                     });
                     let mut stored = false;
                     if let Some(bitmap) = bitmap
-                        && let Some(entry) = self.apps.get_mut(id as usize)
+                        && let Some(&index) = self.id_index.get(&id)
+                        && let Some(entry) = self.apps.get_mut(index)
                     {
                         entry.icon = Some(bitmap);
                         stored = true;
@@ -1190,7 +1327,16 @@ impl Launcher {
                 }
             }
             WorkerMessage::Failed(error) => {
+                if matches!(self.scan, ScanState::Ready) {
+                    // A rescan can fail simply because the shell is busy installing or removing
+                    // software. The current list stays usable; the next summon retries after a
+                    // backoff instead of showing an error the user cannot act on.
+                    self.rescan_failures = self.rescan_failures.saturating_add(1);
+                    crate::console::err(&format!("luma: 刷新应用列表失败：{error}"));
+                    return;
+                }
                 self.apps.clear();
+                self.id_index.clear();
                 self.icons.reset();
                 self.selected = 0;
                 self.scan = ScanState::Failed(error);
@@ -1206,12 +1352,14 @@ impl Launcher {
         if !matches!(self.scan, ScanState::Ready) {
             return;
         }
-        let mut wanted: Vec<(u32, String)> = Vec::new();
+        let mut wanted: Vec<(u64, String)> = Vec::new();
+        let mut visible_ids: Vec<u64> = Vec::with_capacity(visible.len());
         for &index in visible {
             let Some(entry) = self.apps.get(index) else {
                 continue;
             };
             let id = entry.info.id;
+            visible_ids.push(id);
             if entry.icon.is_some() {
                 self.icons.touch(id);
                 continue;
@@ -1223,7 +1371,8 @@ impl Launcher {
         }
         if !wanted.is_empty()
             && let Some(tx) = &self.icon_tx
-            && let Err(mpsc::SendError(returned)) = tx.send(wanted)
+            && let Err(mpsc::SendError(IndexRequest::Icons(returned))) =
+                tx.send(IndexRequest::Icons(wanted))
         {
             for (id, _) in returned {
                 self.icons.unrequest(id);
@@ -1231,8 +1380,10 @@ impl Launcher {
         }
         let resident = self.apps.iter().filter(|entry| entry.icon.is_some()).count();
         if resident > ICON_CACHE_LIMIT {
-            for id in self.icons.trim(resident, ICON_CACHE_LIMIT, visible) {
-                if let Some(entry) = self.apps.get_mut(id as usize) {
+            for id in self.icons.trim(resident, ICON_CACHE_LIMIT, &visible_ids) {
+                if let Some(&index) = self.id_index.get(&id)
+                    && let Some(entry) = self.apps.get_mut(index)
+                {
                     entry.icon = None;
                 }
             }
@@ -2377,6 +2528,34 @@ impl Launcher {
             .iter()
             .map(|engine| (*engine, engine.label()))
             .collect();
+        let mut rescan_interval = self.config.rescan_interval;
+        let rescan_options: Vec<(RescanInterval, &'static str)> = RescanInterval::ALL
+            .iter()
+            .map(|value| (*value, value.label()))
+            .collect();
+        let mut rescan_change: Option<RescanInterval> = None;
+        settings_card(ui, |ui| {
+            ui.row().w_fill().items_center().gap(16).children(|ui| {
+                ui.column().gap(6.0).w_fill().children(|ui| {
+                    ui.text("应用列表刷新")
+                        .text_size(14.5)
+                        .font_medium()
+                        .text_color(TEXT_PRIMARY);
+                    ui.text("呼出时检查是否有新安装的应用，结果没变就不重绘")
+                        .text_size(12.0)
+                        .text_color(TEXT_TERTIARY)
+                        .truncate()
+                        .w_fill();
+                });
+                if ui
+                    .select(&mut rescan_interval, &rescan_options)
+                    .w(130.0)
+                    .changed()
+                {
+                    rescan_change = Some(rescan_interval);
+                }
+            });
+        });
         settings_card(ui, |ui| {
             ui.row().w_fill().items_center().gap(16).children(|ui| {
                 ui.column().gap(6.0).w_fill().children(|ui| {
@@ -2431,6 +2610,33 @@ impl Launcher {
         if let Some(engine) = engine_change {
             self.set_search_engine(engine);
         }
+        if let Some(interval) = rescan_change {
+            self.set_rescan_interval(interval);
+        }
+    }
+
+    /// Persists the automatic rescan period chosen in the settings center.
+    fn set_rescan_interval(&mut self, interval: RescanInterval) {
+        if self.config.rescan_interval == interval {
+            return;
+        }
+        let before = self.config.clone();
+        self.config.rescan_interval = interval;
+        if let Err(error) = config::save(&self.config) {
+            self.config = before;
+            self.settings_notice = None;
+            self.settings_error = Some(format!("无法保存设置：{error}"));
+            return;
+        }
+        self.settings_error = None;
+        // Switching to a period is the moment the user expects the new behaviour to apply, so the
+        // throttle window restarts instead of waiting out the old interval.
+        self.last_rescan_request = None;
+        self.rescan_failures = 0;
+        self.settings_notice = Some(match interval.period() {
+            Some(_) => format!("应用列表已设为呼出时检查，间隔 {}", interval.label()),
+            None => "已关闭自动刷新，仅在启动和手动刷新时更新".to_owned(),
+        });
     }
 
     fn set_search_engine(&mut self, engine: SearchEngine) {
@@ -3226,6 +3432,70 @@ fn build_filtered(
     (filtered, zones)
 }
 
+/// What a rescan result means relative to the live list.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ScanChanges {
+    /// Same entries, same names, same keywords: the merge can be skipped entirely.
+    unchanged: bool,
+    added: usize,
+    removed: usize,
+    first_added: Option<String>,
+}
+
+/// Compares a rescan result with the live list by identity, ignoring order (the scan sorts by
+/// name, so an unchanged set always arrives in the same order anyway).
+fn scan_changes(old: &[AppEntry], new: &[AppInfo]) -> ScanChanges {
+    let unchanged = new.len() == old.len()
+        && new.iter().zip(old).all(|(fresh, current)| {
+            fresh.id == current.info.id
+                && fresh.name == current.info.name
+                && fresh.keywords == current.info.keywords
+        });
+    if unchanged {
+        return ScanChanges {
+            unchanged: true,
+            ..ScanChanges::default()
+        };
+    }
+    let known: HashSet<u64> = old.iter().map(|entry| entry.info.id).collect();
+    let fresh: HashSet<u64> = new.iter().map(|info| info.id).collect();
+    ScanChanges {
+        unchanged: false,
+        added: fresh.difference(&known).count(),
+        removed: known.difference(&fresh).count(),
+        first_added: new
+            .iter()
+            .find(|info| !known.contains(&info.id))
+            .map(|info| info.name.clone()),
+    }
+}
+
+/// Wait before the next automatic rescan: the configured period, stretched to an exponential
+/// backoff after consecutive failures (30 s → 2 min → 10 min, then capped).
+fn rescan_delay(period: Duration, failures: u32) -> Duration {
+    const BACKOFF: [Duration; 3] = [
+        Duration::from_secs(30),
+        Duration::from_secs(120),
+        Duration::from_secs(600),
+    ];
+    if failures == 0 {
+        return period;
+    }
+    let step = BACKOFF[(failures as usize - 1).min(BACKOFF.len() - 1)];
+    period.max(step)
+}
+
+/// Footer notice for a rescan that changed the list.
+fn rescan_notice(added: usize, removed: usize, first_added: Option<&str>) -> String {
+    match (added, removed) {
+        (added, 0) if added > 0 => match first_added {
+            Some(name) => format!("已更新 {added} 项：{name}"),
+            None => format!("已更新 {added} 项"),
+        },
+        (added, removed) => format!("已更新：+{added} −{removed}"),
+    }
+}
+
 /// Pinned entries in pin order; stale keys match no row and are skipped without being removed.
 fn pinned_rows(rows: &[LauncherRow], usage: &UsageBook) -> (Vec<usize>, Vec<RowZone>) {
     let mut indices = Vec::new();
@@ -3621,6 +3891,9 @@ impl Launcher {
         }
         if activated {
             self.prepare_for_open();
+            // Same refresh policy as a hotkey summon: a hand-off from another process is still a
+            // summon from the user's point of view.
+            self.maybe_rescan_on_summon(app.waker());
             if app.windows().contains(&Window::MAIN) {
                 app.focus_window_with_token(Window::MAIN, activation_token.as_deref());
             } else {
@@ -3661,7 +3934,7 @@ impl Launcher {
                         self.request_links_panel();
                         self.open_links_panel(app);
                     }
-                    "reload" => self.begin_scan(app.waker()),
+                    "reload" => self.request_rescan(app.waker()),
                     "quit" => {
                         app.quit();
                         return;
@@ -3717,15 +3990,16 @@ pub fn run(instance: Option<SingleInstance>, show_on_start: bool) -> Result<(), 
     cpui::run_in_background(options, Launcher::new(instance, show_on_start))
 }
 
-/// Index worker: scans installed applications once, then stays parked on `icon_rx` as the
-/// on-demand icon extractor. The UI asks only for icons of rows it is about to paint, so the
-/// resident process never extracts (or keeps) icons nobody has looked at. Dropping the sender
-/// on the next rescan or on exit lets the thread finish.
+/// Index worker: scans installed applications, reports the result, then stays parked on the
+/// request channel serving repeat scans and on-demand icon extraction. Repeat scans let a newly
+/// installed application appear without a restart; the UI asks only for icons of rows it is about
+/// to paint, so the resident process never extracts (or keeps) icons nobody has looked at.
+/// Dropping the sender on the next rescan or on exit lets the thread finish.
 fn spawn_scan_worker(
     generation: u64,
     tx: Sender<AppEvent>,
     waker: Waker,
-    icon_rx: Receiver<Vec<(u32, String)>>,
+    request_rx: Receiver<IndexRequest>,
 ) {
     let worker_tx = tx.clone();
     let worker_waker = waker.clone();
@@ -3734,45 +4008,37 @@ fn spawn_scan_worker(
         .spawn(move || {
             apps::warmup_matcher();
 
-            let scanned = match apps::scan_installed_apps() {
-                Ok(scanned) => scanned,
-                Err(error) => {
-                    let _ = tx.send(AppEvent::Worker {
-                        generation,
-                        message: WorkerMessage::Failed(error),
-                    });
-                    waker.wake();
-                    return;
-                }
-            };
-
-            if tx
-                .send(AppEvent::Worker {
-                    generation,
-                    message: WorkerMessage::Scanned(scanned),
-                })
-                .is_err()
-            {
+            // A failed scan must not end the thread: the next rescan can still succeed, and the
+            // same thread keeps serving icon requests either way.
+            if !scan_and_report(generation, &tx, &waker) {
                 return;
             }
-            waker.wake();
 
-            // Icons arrive in small batches so visible rows fill in progressively instead of
-            // waiting for the slowest shell item.
-            while let Ok(request) = icon_rx.recv() {
-                for chunk in request.chunks(ICON_BATCH) {
-                    let icons = apps::load_icons(chunk);
-                    let ids: Vec<u32> = chunk.iter().map(|(id, _)| *id).collect();
-                    if tx
-                        .send(AppEvent::Worker {
-                            generation,
-                            message: WorkerMessage::Icons { ids, icons },
-                        })
-                        .is_err()
-                    {
-                        return;
+            while let Ok(request) = request_rx.recv() {
+                match request {
+                    IndexRequest::Rescan => {
+                        if !scan_and_report(generation, &tx, &waker) {
+                            return;
+                        }
                     }
-                    waker.wake();
+                    // Icons arrive in small batches so visible rows fill in progressively instead
+                    // of waiting for the slowest shell item.
+                    IndexRequest::Icons(batch) => {
+                        for chunk in batch.chunks(ICON_BATCH) {
+                            let icons = apps::load_icons(chunk);
+                            let ids: Vec<u64> = chunk.iter().map(|(id, _)| *id).collect();
+                            if tx
+                                .send(AppEvent::Worker {
+                                    generation,
+                                    message: WorkerMessage::Icons { ids, icons },
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                            waker.wake();
+                        }
+                    }
                 }
             }
         });
@@ -3784,6 +4050,28 @@ fn spawn_scan_worker(
         });
         worker_waker.wake();
     }
+}
+
+/// Runs one scan on the worker thread and reports it to the UI; false when the UI is gone.
+fn scan_and_report(generation: u64, tx: &Sender<AppEvent>, waker: &Waker) -> bool {
+    let timer = profile::start(Sec::Rescan);
+    let scanned = apps::scan_installed_apps();
+    profile::stop(Sec::Rescan, timer);
+    let message = match scanned {
+        Ok(scanned) => WorkerMessage::Scanned(scanned),
+        Err(error) => WorkerMessage::Failed(error),
+    };
+    if tx
+        .send(AppEvent::Worker {
+            generation,
+            message,
+        })
+        .is_err()
+    {
+        return false;
+    }
+    waker.wake();
+    true
 }
 
 #[cfg(target_os = "windows")]
@@ -3872,6 +4160,91 @@ mod tests {
             .iter()
             .position(|item| item.uri == "ms-settings:bluetooth")
             .expect("bluetooth entry")
+    }
+
+    fn app_entry(name: &str, target: &str) -> AppEntry {
+        AppEntry {
+            info: AppInfo {
+                id: apps::launch_id(target),
+                name: name.to_owned(),
+                launch_target: target.to_owned(),
+                keywords: Vec::new(),
+                kind: EntryKind::Application,
+            },
+            icon: None,
+        }
+    }
+
+    #[test]
+    fn scan_changes_reports_identity_diff_and_unchanged() {
+        let live = vec![
+            app_entry("Firefox", "target:firefox"),
+            app_entry("Zotero", "target:zotero"),
+        ];
+        let same = |name: &str, target: &str| {
+            let entry = app_entry(name, target);
+            entry.info
+        };
+
+        // Identical result: the merge is skipped entirely.
+        let identical = vec![same("Firefox", "target:firefox"), same("Zotero", "target:zotero")];
+        assert_eq!(
+            scan_changes(&live, &identical),
+            ScanChanges {
+                unchanged: true,
+                ..ScanChanges::default()
+            }
+        );
+
+        // One new application installed.
+        let inserted = vec![
+            same("Firefox", "target:firefox"),
+            same("Slack", "target:slack"),
+            same("Zotero", "target:zotero"),
+        ];
+        let changes = scan_changes(&live, &inserted);
+        assert!(!changes.unchanged);
+        assert_eq!((changes.added, changes.removed), (1, 0));
+        assert_eq!(changes.first_added.as_deref(), Some("Slack"));
+
+        // One application uninstalled.
+        let removed = vec![same("Firefox", "target:firefox")];
+        let changes = scan_changes(&live, &removed);
+        assert!(!changes.unchanged);
+        assert_eq!((changes.added, changes.removed), (0, 1));
+        assert_eq!(changes.first_added, None);
+
+        // A renamed entry is a change without additions or removals: no notice, but the list and
+        // the search forms are rebuilt.
+        let renamed = vec![
+            same("Firefox 浏览器", "target:firefox"),
+            same("Zotero", "target:zotero"),
+        ];
+        let changes = scan_changes(&live, &renamed);
+        assert!(!changes.unchanged);
+        assert_eq!((changes.added, changes.removed), (0, 0));
+    }
+
+    #[test]
+    fn rescan_delay_throttles_and_backs_off() {
+        let period = Duration::from_secs(30);
+        assert_eq!(rescan_delay(period, 0), period, "first attempt uses the period");
+        assert_eq!(rescan_delay(period, 1), Duration::from_secs(30));
+        assert_eq!(rescan_delay(period, 2), Duration::from_secs(120));
+        assert_eq!(rescan_delay(period, 3), Duration::from_secs(600));
+        assert_eq!(rescan_delay(period, 9), Duration::from_secs(600), "capped");
+        // A long manual period is never shortened by the backoff table.
+        let five = Duration::from_secs(300);
+        assert_eq!(rescan_delay(five, 1), five);
+        assert_eq!(rescan_delay(five, 3), Duration::from_secs(600));
+    }
+
+    #[test]
+    fn rescan_notice_names_what_changed() {
+        assert_eq!(rescan_notice(1, 0, Some("微信")), "已更新 1 项：微信");
+        assert_eq!(rescan_notice(3, 0, Some("微信")), "已更新 3 项：微信");
+        assert_eq!(rescan_notice(2, 1, Some("微信")), "已更新：+2 −1");
+        assert_eq!(rescan_notice(0, 1, None), "已更新：+0 −1");
     }
 
     /// Seven rows: three applications, three active links and the 蓝牙 setting.

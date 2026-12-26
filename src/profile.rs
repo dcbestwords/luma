@@ -33,6 +33,10 @@ pub enum Sec {
     Footer,
     PrepareForOpen,
     RebuildFiltered,
+    /// One background rescan of the application index (worker thread).
+    Rescan,
+    /// Merging a rescan result into the live list (UI thread).
+    Merge,
     OverviewBuild,
     SearchFilter,
     SyncLinks,
@@ -62,6 +66,8 @@ const SEC_NAMES: [&str; SEC_COUNT] = [
     "footer",
     "prepare_for_open",
     "rebuild_filtered",
+    "rescan",
+    "merge",
     "overview_build",
     "search_filter",
     "sync_links",

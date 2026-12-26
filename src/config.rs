@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use cpui::{Key, KeyCode, Shortcut};
 use serde::{Deserialize, Serialize};
@@ -68,6 +69,50 @@ impl SearchEngine {
             SearchEngine::Baidu => format!("https://www.baidu.com/s?wd={encoded}"),
             SearchEngine::Google => format!("https://www.google.com/search?q={encoded}"),
             SearchEngine::DuckDuckGo => format!("https://duckduckgo.com/?q={encoded}"),
+        }
+    }
+}
+
+/// How often the resident process re-scans the installed-application index while it runs.
+///
+/// Every summon asks the index worker for a fresh scan once this period has elapsed; a scan that
+/// finds no change costs one enumeration on the worker thread and nothing on the UI thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RescanInterval {
+    /// Scan only at startup and on an explicit refresh from the tray menu.
+    Disabled,
+    #[default]
+    ThirtySeconds,
+    OneMinute,
+    FiveMinutes,
+}
+
+impl RescanInterval {
+    /// Choices in the order the settings dropdown lists them.
+    pub const ALL: [RescanInterval; 4] = [
+        RescanInterval::Disabled,
+        RescanInterval::ThirtySeconds,
+        RescanInterval::OneMinute,
+        RescanInterval::FiveMinutes,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RescanInterval::Disabled => "关闭",
+            RescanInterval::ThirtySeconds => "30 秒",
+            RescanInterval::OneMinute => "1 分钟",
+            RescanInterval::FiveMinutes => "5 分钟",
+        }
+    }
+
+    /// Minimum time between two background scans; `None` turns automatic rescans off.
+    pub fn period(self) -> Option<Duration> {
+        match self {
+            RescanInterval::Disabled => None,
+            RescanInterval::ThirtySeconds => Some(Duration::from_secs(30)),
+            RescanInterval::OneMinute => Some(Duration::from_secs(60)),
+            RescanInterval::FiveMinutes => Some(Duration::from_secs(300)),
         }
     }
 }
@@ -167,6 +212,9 @@ pub struct Config {
     pub hotkey: HotkeySetting,
     #[serde(default)]
     pub search_engine: SearchEngine,
+    /// How often the application index is re-scanned while the launcher runs.
+    #[serde(default)]
+    pub rescan_interval: RescanInterval,
     /// Extra search terms per stable entry key (`app:<target>`, `link:<id>`, `setting:<uri>`).
     #[serde(default)]
     pub aliases: BTreeMap<String, Vec<String>>,
@@ -180,6 +228,7 @@ struct FileOut<'a> {
     version: u32,
     hotkey: &'a HotkeySetting,
     search_engine: SearchEngine,
+    rescan_interval: RescanInterval,
     aliases: &'a BTreeMap<String, Vec<String>>,
     hidden: &'a [String],
 }
@@ -190,6 +239,8 @@ struct RawFile {
     hotkey: HotkeySetting,
     #[serde(default)]
     search_engine: SearchEngine,
+    #[serde(default)]
+    rescan_interval: RescanInterval,
     #[serde(default)]
     aliases: BTreeMap<String, Vec<String>>,
     #[serde(default)]
@@ -239,6 +290,7 @@ fn save_to(path: &Path, config: &Config) -> Result<(), String> {
         version: FILE_VERSION,
         hotkey: &config.hotkey,
         search_engine: config.search_engine,
+        rescan_interval: config.rescan_interval,
         aliases: &config.aliases,
         hidden: &config.hidden,
     };
@@ -284,6 +336,7 @@ impl Config {
         Self {
             hotkey,
             search_engine: raw.search_engine,
+            rescan_interval: raw.rescan_interval,
             aliases,
             hidden,
         }
@@ -529,6 +582,50 @@ mod tests {
         assert_eq!(loaded.aliases_for("app:a"), ["ok".to_owned()]);
         assert!(loaded.aliases_for("app:b").is_empty());
         assert_eq!(loaded.hidden, ["link:1"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rescan_interval_defaults_to_thirty_seconds_and_parses_old_files() {
+        assert_eq!(
+            Config::default().rescan_interval,
+            RescanInterval::ThirtySeconds
+        );
+        assert_eq!(RescanInterval::default(), RescanInterval::ThirtySeconds);
+        assert_eq!(
+            RescanInterval::default().period(),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(RescanInterval::Disabled.period(), None);
+
+        // A config.json written before the field existed keeps working and picks up the default.
+        let dir = temp_dir("rescan-legacy");
+        let path = dir.join("config.json");
+        fs::write(
+            &path,
+            r#"{ "version": 1, "hotkey": { "mode": "default" }, "search_engine": "baidu" }"#,
+        )
+        .unwrap();
+        let loaded = load_from(&path).unwrap();
+        assert_eq!(loaded.rescan_interval, RescanInterval::ThirtySeconds);
+
+        // Every label and period round-trips through JSON.
+        for value in RescanInterval::ALL {
+            fs::write(
+                &path,
+                format!(
+                    r#"{{ "version": 1, "rescan_interval": "{}" }}"#,
+                    match value {
+                        RescanInterval::Disabled => "disabled",
+                        RescanInterval::ThirtySeconds => "thirty_seconds",
+                        RescanInterval::OneMinute => "one_minute",
+                        RescanInterval::FiveMinutes => "five_minutes",
+                    }
+                ),
+            )
+            .unwrap();
+            assert_eq!(load_from(&path).unwrap().rescan_interval, value);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

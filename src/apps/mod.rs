@@ -9,6 +9,8 @@ mod windows;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd"))]
 mod unix;
 
+use std::collections::HashSet;
+
 use cpui::Bitmap;
 use ib_matcher::matcher::{IbMatcher, PinyinMatchConfig};
 use ib_matcher::pinyin::PinyinNotation;
@@ -26,8 +28,9 @@ pub enum EntryKind {
 /// A launchable application or website shortcut.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppInfo {
-    /// Stable within one merged list; used to pair asynchronously loaded icons with their app.
-    pub id: u32,
+    /// Stable identity derived from [`launch_id`], so a rescan that inserts or removes entries
+    /// never shifts an entry's id. Used to pair asynchronously loaded icons with their app.
+    pub id: u64,
     pub name: String,
     /// Launch target: a shell/executable target for applications, or a normalized URL for links.
     pub launch_target: String,
@@ -44,7 +47,7 @@ pub struct AppEntry {
 
 /// Raw RGBA pixels of an app icon, transferred from the worker thread to the UI thread.
 pub struct LoadedIcon {
-    pub id: u32,
+    pub id: u64,
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
@@ -72,15 +75,35 @@ pub fn scan_installed_apps() -> Result<Vec<AppInfo>, String> {
             .cmp(&b.name.to_lowercase())
             .then_with(|| a.launch_target.cmp(&b.launch_target))
     });
-    for (index, app) in apps.iter_mut().enumerate() {
-        app.id = index as u32;
+    // The id is an identity, not a position: it comes from the launch target, so entries keep it
+    // across rescans and an inserted app never shifts the icons of the entries after it.
+    let mut seen = HashSet::new();
+    for app in apps.iter_mut() {
+        app.id = launch_id(&app.launch_target);
+        // A 64-bit collision is not expected; folding the name in keeps both entries addressable
+        // instead of silently letting one entry's icon land on the other.
+        if !seen.insert(app.id) {
+            app.id = launch_id(&format!("{}\u{0}{}", app.launch_target, app.name));
+        }
     }
     Ok(apps)
 }
 
+/// Stable 64-bit identity of a launch target (FNV-1a). Deterministic across runs and machines.
+pub fn launch_id(target: &str) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET;
+    for byte in target.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
 /// Extracts icons for the given `(id, launch target)` pairs. Failures are skipped silently so a
 /// single broken icon never blocks the rest of the list.
-pub fn load_icons(targets: &[(u32, String)]) -> Vec<LoadedIcon> {
+pub fn load_icons(targets: &[(u64, String)]) -> Vec<LoadedIcon> {
     #[cfg(target_os = "windows")]
     {
         windows::load_icons(targets)
@@ -474,6 +497,40 @@ mod tests {
         assert_eq!(names_for(&apps, "wx"), ["微信"]);
         assert_eq!(names_for(&apps, "weixin"), ["微信"]);
         assert_eq!(names_for(&apps, "wyyy"), ["网易云音乐"]);
+    }
+
+    #[test]
+    fn launch_id_is_stable_and_target_specific() {
+        let a = launch_id("shell:AppsFolder\\WeChat");
+        let b = launch_id("shell:AppsFolder\\WeChat");
+        let c = launch_id("shell:AppsFolder\\Notepad");
+        assert_eq!(a, b, "same target must hash identically");
+        assert_ne!(a, c, "different targets must differ");
+        // Pinned value: changing the hash silently would invalidate every cached icon key.
+        assert_eq!(a, 0xd08a_f431_2ff5_4ec9);
+    }
+
+    #[test]
+    fn launch_id_survives_an_insertion() {
+        let id_of = |entries: &[AppEntry], name: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.info.name == name)
+                .map(|entry| entry.info.id)
+        };
+        let stamp = |names: &[&str]| -> Vec<AppEntry> {
+            let mut entries: Vec<AppEntry> = names.iter().map(|name| app(name)).collect();
+            for entry in entries.iter_mut() {
+                entry.info.id = launch_id(&entry.info.launch_target);
+            }
+            entries
+        };
+        // "Alpha" sorts before "Zeta"; inserting it must not change any other entry's id.
+        let before = stamp(&["Zeta", "Beta"]);
+        let after = stamp(&["Zeta", "Alpha", "Beta"]);
+        assert_eq!(id_of(&before, "Zeta"), id_of(&after, "Zeta"));
+        assert_eq!(id_of(&before, "Beta"), id_of(&after, "Beta"));
+        assert!(id_of(&after, "Alpha").is_some_and(|id| Some(id) != id_of(&before, "Zeta")));
     }
 
     #[test]
