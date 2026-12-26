@@ -49,8 +49,6 @@ const FILES_LIMIT: usize = 40;
 /// How long the Files query waits for Everything before giving up: an order of magnitude above
 /// the measured round trip, so a slow moment does not show up as an empty list.
 const FILES_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
-/// Quiet window that ends a typing burst before the `luma-everything` thread queries.
-const FILES_COALESCE: std::time::Duration = std::time::Duration::from_millis(60);
 /// How long the worker keeps retrying while Everything is not running yet.
 const FILES_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Usage keys of opened files are `file:<path>`; the prefix is also how they are found again.
@@ -4916,29 +4914,23 @@ fn file_usage_key(path: &str) -> String {
 
 /// Starts the `luma-everything` thread and returns its request channel.
 ///
-/// The thread owns the whole query pipeline so nothing on the UI thread ever blocks on IPC:
-/// it waits for a request, then keeps draining the channel for [`FILES_COALESCE`] so a burst of
-/// keystrokes collapses into the newest query, runs that one query, reports it, and parks again.
+/// The thread owns the whole query pipeline so nothing on the UI thread ever blocks on IPC.
+/// Each pass drains whatever queued while the previous query was in flight and asks Everything
+/// only about the newest query, so a fast typist costs one IPC round trip per reply rather than
+/// one per keystroke — without a debounce delay in front of the first result.
 fn spawn_files_worker(events: Sender<AppEvent>, waker: Option<Waker>) -> Option<Sender<String>> {
     let (tx, rx) = mpsc::channel::<String>();
     let spawned = thread::Builder::new()
         .name("luma-everything".to_owned())
         .spawn(move || {
-            use std::sync::mpsc::RecvTimeoutError;
-
             let mut query = match rx.recv() {
                 Ok(query) => query,
                 Err(_) => return,
             };
             loop {
-                // Typing coalescing: the last request of a burst wins, and the burst ends after a
-                // short quiet window instead of a fixed delay from the first keystroke.
-                loop {
-                    match rx.recv_timeout(FILES_COALESCE) {
-                        Ok(newer) => query = newer,
-                        Err(RecvTimeoutError::Timeout) => break,
-                        Err(RecvTimeoutError::Disconnected) => return,
-                    }
+                // Latest wins: anything that arrived while the last query ran replaces it.
+                while let Ok(newer) = rx.try_recv() {
+                    query = newer;
                 }
                 let result = run_files_query(&query);
                 if events
