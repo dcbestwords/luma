@@ -856,10 +856,10 @@ impl Launcher {
         self.candidate_selected = false;
         self.pinned_selection_visible = false;
         // Entering the launcher is also the first moment the Files screen could be used; probing
-        // here keeps the candidate row honest without touching the query path later on.
-        if self.config.file_search {
-            self.refresh_files_ready();
-        }
+        // here keeps the candidate row honest without touching the query path later on. It runs
+        // even while the feature is switched off, because the settings card needs to know whether
+        // Everything is there before it can offer the switch at all.
+        self.refresh_files_ready();
         self.files_query.clear();
         self.files_hits.clear();
         self.files_total = 0;
@@ -1809,10 +1809,9 @@ impl Launcher {
             self.notice = None;
             self.candidate_selected = false;
             // The candidate row only appears when Everything is actually up, so a query refresh
-            // is also the moment to re-check that.
-            if self.config.file_search {
-                self.refresh_files_ready();
-            }
+            // is also the moment to re-check that; the settings switch needs the same answer even
+            // when the feature is off, so this stays unconditional.
+            self.refresh_files_ready();
             self.rebuild_filtered();
         }
     }
@@ -3277,10 +3276,12 @@ impl Launcher {
                         .text_size(14.5)
                         .font_medium()
                         .text_color(if files_ready { TEXT_PRIMARY } else { TEXT_TERTIARY });
-                    ui.text(if files_ready {
+                    ui.text(if !files_ready {
+                        "需要正在运行的 Everything：安装并启动后会自动恢复"
+                    } else if file_search_on {
                         "搜索结果里多一行「在文件中查找」，回车进入独立模式，不索引、不常驻内存"
                     } else {
-                        "需要正在运行的 Everything：安装并启动后会自动恢复"
+                        "关闭状态：开启后搜索结果首行会多出「在文件中查找」，走 Everything 的索引"
                     })
                     .text_size(12.0)
                     .text_color(if files_ready { TEXT_TERTIARY } else { DANGER_TEXT })

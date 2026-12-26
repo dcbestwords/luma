@@ -215,9 +215,10 @@ pub struct Config {
     /// How often the application index is re-scanned while the launcher runs.
     #[serde(default)]
     pub rescan_interval: RescanInterval,
-    /// Whole-disk file search in the Files screen. Needs a running Everything instance; when none
-    /// is found the switch stays visible but greyed out, and the screen explains why.
-    #[serde(default = "file_search_default")]
+    /// Whole-disk file search in the Files screen. Off until the user turns it on, because it is
+    /// useless without a running Everything instance; when none is found the switch stays visible
+    /// but greyed out, and the screen explains why.
+    #[serde(default)]
     pub file_search: bool,
     /// Extra search terms per stable entry key (`app:<target>`, `link:<id>`, `setting:<uri>`).
     #[serde(default)]
@@ -246,18 +247,12 @@ struct RawFile {
     search_engine: SearchEngine,
     #[serde(default)]
     rescan_interval: RescanInterval,
-    #[serde(default = "file_search_default")]
+    #[serde(default)]
     file_search: bool,
     #[serde(default)]
     aliases: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     hidden: Vec<String>,
-}
-
-/// File search is on out of the box: the only precondition is a running Everything, and the
-/// settings switch greys itself out when that is missing.
-fn file_search_default() -> bool {
-    true
 }
 
 /// Path of the preferences file inside the Luma configuration directory.
@@ -641,6 +636,30 @@ mod tests {
             .unwrap();
             assert_eq!(load_from(&path).unwrap().rescan_interval, value);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_search_is_off_until_the_user_opts_in() {
+        assert!(!Config::default().file_search);
+
+        // A config.json from before the switch existed loads with the feature off, not on.
+        let dir = temp_dir("file-search-legacy");
+        let path = dir.join("config.json");
+        fs::write(
+            &path,
+            r#"{ "version": 1, "hotkey": { "mode": "default" }, "search_engine": "baidu" }"#,
+        )
+        .unwrap();
+        assert!(!load_from(&path).unwrap().file_search);
+
+        // Once turned on it survives a save/load round trip.
+        let enabled = Config {
+            file_search: true,
+            ..Config::default()
+        };
+        save_to(&path, &enabled).unwrap();
+        assert!(load_from(&path).unwrap().file_search);
         let _ = fs::remove_dir_all(&dir);
     }
 
