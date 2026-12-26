@@ -4,6 +4,7 @@ mod apps;
 mod autostart;
 mod config;
 pub mod console;
+mod files;
 mod launcher;
 mod links;
 mod links_panel;
@@ -23,6 +24,7 @@ Luma 启动器 — 常驻后台的键盘优先应用启动器
   luma                 在后台启动（仅运行一个实例）
   luma --show, -s      启动并立即显示启动器窗口
   luma --list-apps     打印已发现的应用后退出（诊断用）
+  luma --files 关键词  用 Everything 全盘搜文件并打印结果后退出（诊断用）
   luma --help, -h      显示本帮助
   luma --version, -V   显示版本
 
@@ -65,17 +67,24 @@ pub fn main_entry() -> Result<(), Box<dyn std::error::Error>> {
     // detached, otherwise closing the terminal would terminate it.
     if args
         .iter()
-        .any(|arg| matches!(arg.as_str(), "--list-apps" | "--help" | "-h" | "--version" | "-V"))
+        .any(|arg| matches!(arg.as_str(), "--list-apps" | "--files" | "--help" | "-h" | "--version" | "-V"))
     {
         console::attach_console_for_output();
     }
 
     let mut show_on_start = false;
-    for arg in &args {
+    let mut position = 0;
+    while position < args.len() {
+        let arg = &args[position];
         match arg.as_str() {
             "--show" | "-s" => show_on_start = true,
             "--list-apps" => {
                 list_apps()?;
+                return Ok(());
+            }
+            "--files" => {
+                // Everything after the flag is the query, so `--files foo bar` searches "foo bar".
+                search_files(&args[position + 1..].join(" "))?;
                 return Ok(());
             }
             "--help" | "-h" => {
@@ -90,6 +99,7 @@ pub fn main_entry() -> Result<(), Box<dyn std::error::Error>> {
             // passing a path) simply summon the running instance.
             _ => {}
         }
+        position += 1;
     }
 
     let instance = match SingleInstance::acquire(APP_ID) {
@@ -115,6 +125,32 @@ fn list_apps() -> Result<(), String> {
             app.name,
             app.launch_target
         ));
+    }
+    console::out(&text);
+    Ok(())
+}
+
+/// Diagnostic entry point for the file search: proves the Everything IPC path end to end and
+/// reports the round-trip cost the Files screen will pay per keystroke.
+fn search_files(query: &str) -> Result<(), String> {
+    if query.trim().is_empty() {
+        return Err("用法：luma --files 关键词".to_owned());
+    }
+    let availability = files::probe();
+    if availability != files::Availability::Ready {
+        return Err("未检测到正在运行的 Everything".to_owned());
+    }
+    let limit = 40;
+    let search = files::query(query, limit, files::DEFAULT_TIMEOUT)?;
+    let mut text = format!(
+        "“{query}” 命中 {} 项（Everything 报告 {} 项，取前 {limit} 项），IPC 往返 {:.1} ms：\n",
+        search.hits.len(),
+        search.total,
+        search.elapsed.as_secs_f64() * 1000.0
+    );
+    for (index, hit) in search.hits.iter().enumerate() {
+        let kind = if hit.is_dir { "dir " } else { "file" };
+        text.push_str(&format!("{:>4}. [{kind}] {}\n", index + 1, hit.path));
     }
     console::out(&text);
     Ok(())
