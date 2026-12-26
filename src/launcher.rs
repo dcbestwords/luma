@@ -49,8 +49,6 @@ const FILES_LIMIT: usize = 40;
 /// How long the Files query waits for Everything before giving up: an order of magnitude above
 /// the measured round trip, so a slow moment does not show up as an empty list.
 const FILES_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
-/// Recently opened files listed on the Files screen before a query is typed.
-const FILES_RECENT: usize = 3;
 /// Quiet window that ends a typing burst before the `luma-everything` thread queries.
 const FILES_COALESCE: std::time::Duration = std::time::Duration::from_millis(60);
 /// How long the worker keeps retrying while Everything is not running yet.
@@ -717,6 +715,9 @@ impl Launcher {
             } else {
                 compact_base_height() + pinned_grid_height(self.filtered.len())
             }
+        } else if self.screen == Screen::Files && self.files_query.trim().is_empty() {
+            // Same compact shell as the empty search view: header, hairline, footer.
+            SHADOW_MARGIN * 2.0 + HEADER_H + 1.0 + 1.0 + FOOTER_H
         } else {
             WINDOW_H
         }
@@ -1167,15 +1168,6 @@ impl Launcher {
     /// every opened document is a new entry.
     fn trim_file_usage(&mut self) {
         self.usage.trim_prefix("file:", FILE_USAGE_LIMIT);
-    }
-
-    /// Recently opened files, newest first — the three shown before a query is typed.
-    fn recent_files(&self) -> Vec<String> {
-        self.usage
-            .recent_with_prefix("file:", FILES_RECENT)
-            .into_iter()
-            .map(|key| key[FILE_PREFIX.len()..].to_owned())
-            .collect()
     }
 
     /// Requests one icon per extension seen in the current hits. Extracting from the hit itself
@@ -2502,16 +2494,20 @@ impl Launcher {
         theme::panel_frame(ui, |ui| {
             self.files_header(ui);
             ui.container(Style::row().w_fill().h(1).bg(HAIRLINE));
-            ui.column()
-                .fill()
-                .px(10)
-                .py(BODY_PAD_Y)
-                .children(|ui| {
-                    if let Some(index) = self.files_body(ui) {
-                        self.files_selected = index;
-                        open_requested = true;
-                    }
-                });
+            // An empty query shows nothing between the field and the footer, exactly like the
+            // empty search view: the window collapses and the mode stays out of the way.
+            if !self.files_blank() {
+                ui.column()
+                    .fill()
+                    .px(10)
+                    .py(BODY_PAD_Y)
+                    .children(|ui| {
+                        if let Some(index) = self.files_body(ui) {
+                            self.files_selected = index;
+                            open_requested = true;
+                        }
+                    });
+            }
             self.files_footer(ui);
         });
 
@@ -2520,6 +2516,11 @@ impl Launcher {
         } else if reveal_requested {
             self.reveal_selected_file();
         }
+    }
+
+    /// True while the Files screen has nothing typed: only the field and the footer remain.
+    fn files_blank(&self) -> bool {
+        self.screen == Screen::Files && self.files_query.trim().is_empty()
     }
 
     fn files_header(&mut self, ui: &mut Ui<'_>) {
@@ -2605,10 +2606,8 @@ impl Launcher {
     /// Draws the body and returns the index of a clicked row, if any.
     fn files_body(&mut self, ui: &mut Ui<'_>) -> Option<usize> {
         match self.files_status {
-            FilesStatus::Idle => {
-                self.files_idle_view(ui);
-                None
-            }
+            // Unreachable through the UI (an empty query collapses the body), kept total.
+            FilesStatus::Idle => None,
             FilesStatus::Waiting if self.files_hits.is_empty() => {
                 files_notice(
                     ui,
@@ -2723,104 +2722,10 @@ impl Launcher {
         clicked
     }
 
-    /// Shown before anything is typed: how the mode works plus the files opened last.
-    fn files_idle_view(&mut self, ui: &mut Ui<'_>) {
-        let recent = self.recent_files();
-        if recent.is_empty() {
-            files_notice(
-                ui,
-                IconName::FileText,
-                "输入文件名，在整个硬盘中查找",
-                "↑↓ 选择 · ↵ 打开 · Ctrl+↵ 在资源管理器中定位 · Esc 返回",
-            );
-            return;
-        }
-        ui.column().fill().gap(10).children(|ui| {
-            ui.column().items_center().gap(3).children(|ui| {
-                ui.text("输入文件名，在整个硬盘中查找")
-                    .text_size(14.5)
-                    .font_medium()
-                    .text_color(TEXT_PRIMARY);
-                ui.text("↑↓ 选择 · ↵ 打开 · Ctrl+↵ 在资源管理器中定位 · Esc 返回")
-                    .text_size(12.0)
-                    .text_color(TEXT_TERTIARY);
-            });
-            ui.row()
-                .w_fill()
-                .h(26.0)
-                .px(12)
-                .items_center()
-                .children(|ui| {
-                    ui.text("最近打开")
-                        .text_size(11.5)
-                        .font_medium()
-                        .text_color(TEXT_TERTIARY);
-                });
-            for path in recent {
-                let name = files::split_parent(&path).1.to_owned();
-                let parent = files::split_parent(&path).0.to_owned();
-                let (_, response) = ui
-                    .row()
-                    .w_fill()
-                    .h(ROW_H)
-                    .px(12)
-                    .gap(14)
-                    .items_center()
-                    .rounded(13)
-                    .hover(|style| style.bg(ROW_HOVER))
-                    .children_with_response(|ui| {
-                        ui.row()
-                            .size(ROW_ICON, ROW_ICON)
-                            .center()
-                            .rounded(10)
-                            .bg(FALLBACK_TILE_BG)
-                            .border(1, FALLBACK_TILE_BORDER)
-                            .children(|ui| {
-                                ui.icon(IconName::FileText)
-                                    .size(19)
-                                    .text_color(TEXT_SECONDARY);
-                            });
-                        ui.column().gap(0).w_fill().children(|ui| {
-                            ui.text(&name)
-                                .text_size(16.0)
-                                .font_medium()
-                                .text_color(TEXT_PRIMARY)
-                                .truncate()
-                                .w_fill();
-                            ui.text(&parent)
-                                .text_size(11.5)
-                                .text_color(TEXT_TERTIARY)
-                                .truncate()
-                                .w_fill();
-                        });
-                    });
-                if response.hovered() {
-                    ui.set_cursor(CursorIcon::Pointer);
-                }
-                if response.clicked() {
-                    match apps::launch_app(&path) {
-                        Ok(()) => {
-                            let key = file_usage_key(&path);
-                            self.usage.record(&key, links::now_unix());
-                            self.trim_file_usage();
-                            if let Err(error) = usage::save(&self.usage) {
-                                crate::console::err(&format!("luma: {error}"));
-                            }
-                            ui.hide_window();
-                        }
-                        Err(error) => {
-                            self.files_error = Some(format!("无法打开文件：{error}"));
-                        }
-                    }
-                }
-            }
-        });
-    }
-
     fn files_footer(&mut self, ui: &mut Ui<'_>) {
         ui.container(Style::row().w_fill().h(1).bg(HAIRLINE));
         let label = match self.files_status {
-            FilesStatus::Idle => "文件搜索 · 无需事前索引".to_owned(),
+            FilesStatus::Idle => "输入文件名，在 Everything 的索引里查找".to_owned(),
             FilesStatus::Waiting => "正在查找…".to_owned(),
             FilesStatus::Unavailable => "Everything 未运行 · 启动后自动恢复".to_owned(),
             FilesStatus::Ready => {

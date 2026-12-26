@@ -216,7 +216,9 @@ impl UsageBook {
         }
     }
 
-    /// The `count` most recently used keys with `prefix`, newest first.
+    /// The `count` most recently used keys with `prefix`, newest first. Only used by tests for now:
+    /// the Files screen keeps the history for ranking but shows no recent list.
+    #[cfg(test)]
     pub fn recent_with_prefix(&self, prefix: &str, count: usize) -> Vec<String> {
         let mut matching: Vec<(&String, i64)> = self
             .entries
