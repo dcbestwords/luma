@@ -1885,8 +1885,18 @@ impl Launcher {
 
     /// Renders the single row offered when a non-empty query matches no ordinary entry.
     /// Returns true when the row was clicked.
+    ///
+    /// The row only looks "selected" while the keyboard is actually on it: once the candidate
+    /// above it is armed, this row is just another unselected row underneath, even though it is
+    /// the only thing the list has to show.
     fn web_search_row(&self, ui: &mut Ui<'_>, query: &str) -> bool {
+        let selected = !self.candidate_selected;
         let label = web_search_label(self.config.search_engine, query);
+        let base_bg = if selected {
+            ROW_SELECTED
+        } else {
+            Color::hex(0x000000).alpha(0.0)
+        };
         let (_, response) = ui
             .row()
             .w_fill()
@@ -1895,8 +1905,10 @@ impl Launcher {
             .gap(14)
             .items_center()
             .rounded(13)
-            .bg(ROW_SELECTED)
-            .hover(|style| style.bg(ROW_SELECTED_HOVER))
+            .bg(base_bg)
+            .hover(move |style| {
+                style.bg(if selected { ROW_SELECTED_HOVER } else { ROW_HOVER })
+            })
             .children_with_response(|ui| {
                 ui.row()
                     .size(ROW_ICON, ROW_ICON)
@@ -1910,12 +1922,16 @@ impl Launcher {
                 ui.text(label)
                     .text_size(16.0)
                     .font_medium()
-                    .text_color(Color::hex(0xFFFFFF))
+                    .text_color(if selected {
+                        Color::hex(0xFFFFFF)
+                    } else {
+                        TEXT_PRIMARY
+                    })
                     .truncate()
                     .w_fill();
                 ui.text("网页搜索")
                     .text_size(12.5)
-                    .text_color(TEXT_SECONDARY);
+                    .text_color(if selected { TEXT_SECONDARY } else { TEXT_TERTIARY });
             });
         if response.hovered() {
             ui.set_cursor(CursorIcon::Pointer);
@@ -2186,6 +2202,9 @@ impl Launcher {
         let slots = build_slots(&self.zones);
         profile::stop(Sec::ListSlots, slots_timer);
         let selected = self.selected.min(self.filtered.len() - 1);
+        // Only one row may look selected per frame: while the candidate above the list is armed,
+        // the row the keyboard would return to keeps its normal background.
+        let highlight_rows = !self.candidate_selected;
         let pointer_engaged = self.pointer_engaged;
         let rows = &self.rows;
         let apps = &self.apps;
@@ -2235,7 +2254,7 @@ impl Launcher {
                         if let RowSource::App(app_index) = entry.source {
                             visible_apps.push(app_index);
                         }
-                        let is_selected = entry_index == selected;
+                        let is_selected = highlight_rows && entry_index == selected;
                         let base_bg = if is_selected {
                             ROW_SELECTED
                         } else {
@@ -2343,7 +2362,10 @@ impl Launcher {
     /// Footer text for a query that matched no ordinary entry; mentions the fallback web search
     /// when the single suggestion row is shown.
     fn no_match_label(&self) -> String {
-        if self.web_fallback_active() {
+        if self.candidate_selected && self.files_candidate() {
+            // Enter goes into the Files screen here, not to the search engine.
+            "没有匹配结果 · Enter 在文件中查找".to_owned()
+        } else if self.web_fallback_active() {
             format!(
                 "没有匹配结果 · Enter 用 {} 搜索网页",
                 self.config.search_engine.label()
@@ -2380,7 +2402,9 @@ impl Launcher {
             .and_then(|index| self.rows.get(index))
             .is_some_and(|row| self.usage.is_pinned(&row.stable_key()));
         let has_pins = !self.usage.pinned_keys().is_empty();
-        let has_selection = self.selected_row_index().is_some();
+        // While the candidate row is armed nothing below it is the current selection, so the
+        // pin/direct-jump hints would be describing a row the user is not on.
+        let has_selection = !self.candidate_selected && self.selected_row_index().is_some();
         let web_fallback = self.web_fallback_active();
         let web_hint = format!("用 {} 搜索", self.config.search_engine.label());
         let esc_hint = if self.query.is_empty() { "关闭" } else { "清空" };
@@ -2437,7 +2461,10 @@ impl Launcher {
                     if has_pins {
                         hint(ui, "Ctrl+1…9", "直达");
                     }
-                    if web_fallback {
+                    if self.candidate_selected && self.files_candidate() {
+                        hint(ui, "↑↓", "选择");
+                        hint(ui, "↵", "在文件中查找");
+                    } else if web_fallback {
                         hint(ui, "↵", &web_hint);
                     } else {
                         hint(ui, "↑↓", "选择");
