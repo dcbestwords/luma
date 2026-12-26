@@ -2815,6 +2815,9 @@ impl Launcher {
         self.confirm_clear = false;
         self.settings_notice = None;
         self.settings_error = None;
+        // Everything may have been closed since the window was summoned; the file-search card
+        // has to describe the current state, not the one from minutes ago.
+        self.refresh_files_ready();
     }
 
     /// Esc in the search view clears the typed query and returns to the overview. A second Esc
@@ -3293,7 +3296,8 @@ impl Launcher {
         });
 
         // Whole-disk search stays visible even when Everything is missing, so the feature is
-        // discoverable; the switch is disabled and the caption says what to do about it.
+        // discoverable; the switch keeps working either way, because it is a saved preference and
+        // turning it off must not depend on a helper process the user may have just quit.
         let mut file_search_on = self.config.file_search;
         let files_ready = self.files_ready;
         settings_card(ui, |ui| {
@@ -3302,30 +3306,32 @@ impl Launcher {
                     ui.text("全盘文件搜索")
                         .text_size(14.5)
                         .font_medium()
-                        .text_color(if files_ready { TEXT_PRIMARY } else { TEXT_TERTIARY });
-                    ui.text(if !files_ready {
-                        "需要正在运行的 Everything：安装并启动后会自动恢复"
+                        .text_color(TEXT_PRIMARY);
+                    ui.text(if file_search_on && !files_ready {
+                        "需要正在运行的 Everything：这项设置照常保存，等它启动后生效"
                     } else if file_search_on {
                         "搜索结果里多一行「在文件中查找」，回车进入独立模式，不索引、不常驻内存"
                     } else {
                         "关闭状态：开启后搜索结果首行会多出「在文件中查找」，走 Everything 的索引"
                     })
                     .text_size(12.0)
-                    .text_color(if files_ready { TEXT_TERTIARY } else { DANGER_TEXT })
+                    .text_color(if file_search_on && !files_ready {
+                        DANGER_TEXT
+                    } else {
+                        TEXT_TERTIARY
+                    })
                     .truncate()
                     .w_fill();
                 });
                 let mut toggled = false;
-                ui.row().disabled(!files_ready).children(|ui| {
-                    let tip = if files_ready {
-                        "写入 config.json 的 file_search"
-                    } else {
-                        "未检测到 Everything"
-                    };
-                    if ui.switch(&mut file_search_on, "").tooltip(tip).changed() {
-                        toggled = true;
-                    }
-                });
+                let tip = if files_ready {
+                    "写入 config.json 的 file_search"
+                } else {
+                    "需要 Everything 运行时才有结果，设置照常保存"
+                };
+                if ui.switch(&mut file_search_on, "").tooltip(tip).changed() {
+                    toggled = true;
+                }
                 if toggled {
                     file_search_change = Some(file_search_on);
                 }
@@ -4584,7 +4590,17 @@ impl Launcher {
         // Ctrl+F jumps straight into the Files screen, which is also the only way to reach its
         // empty state (how-to hints + recent files) without typing a query first.
         if self.config.file_search && ui.shortcut_pressed(Shortcut::command('f')) {
-            self.open_files();
+            // Everything may have quit since the last probe; a stale yes would drop the user into
+            // a screen that can only say "not available" afterwards.
+            self.refresh_files_ready();
+            if self.files_ready {
+                self.open_files();
+            } else {
+                self.error = None;
+                self.notice = Some(
+                    "全盘文件搜索需要正在运行的 Everything：启动后按 Ctrl+F 即可".to_owned(),
+                );
+            }
             ui.request_repaint();
             return;
         }
